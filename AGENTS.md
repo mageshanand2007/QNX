@@ -2,6 +2,9 @@
 
 > **CRITICAL**: This document is the binding operational agreement for all AI agents and engineers working in this repository. Every agent **must** read this file and `ARCHITECTURE.md` before performing any analysis, design, or code generation.
 
+## 1. **Mandatory Pre-Flight Reading**:
+   Every agent must read `AGENTS.md`, `ARCHITECTURE.md`, and `TOOLS_AND_TECHNOLOGIES.md` in full before reading or modifying code.
+
 ---
 
 ## 1. Core Operating Principles & AI Rules
@@ -22,7 +25,8 @@ All AI agents operating in this workspace must adhere strictly to these seven no
    Always run test suites using actual execution tools and report real, unembellished console outputs, exit codes, and timing measurements. Never fabricate or assume test results.
 7. **Architectural Preservation**:
    Preserve existing folder layout and architectural boundaries. Do not create duplicate files, wrapper shims, or unnecessary directory restructurings.
-
+8. **Strict Technology Stack Compliance**:
+   Every agent must read `TOOLS_AND_TECHNOLOGIES.md` in full before performing any analysis, design, implementation, or environment setup. Treat this document as the authoritative source of truth for all approved tools, technologies, frameworks, libraries, dependencies, and development environments. Never invent, introduce, substitute, or install unapproved technologies without explicit user approval. Respect all mandatory, optional, and excluded technology classifications. If the approved stack cannot satisfy a requirement, report the limitation, justify the proposed alternative, and obtain approval before proceeding. Strictly preserve the zero-cost and software-only constraints.
 ---
 
 ## 2. Team Division & File Ownership Matrix
