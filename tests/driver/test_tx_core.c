@@ -342,6 +342,58 @@ static void test_frame_encoding(void)
     printf("  -> PASS\n");
 }
 
+/* ========================================================================= */
+/* Test: Same-ID Arrival Order Preserved After Clean Abort                   */
+/* ========================================================================= */
+static void test_tx_policy_prio_abort_same_id_order(void)
+{
+    printf("[TEST] TX Core PRIO+ABORT same-ID arrival order after clean abort...\n");
+    mock_sja1000_t mock;
+    mock_sja1000_init(&mock);
+
+    can_tx_core_t core;
+    assert(can_tx_core_init(&core, mock_sja1000_get_hal(&mock), CAN_TX_POLICY_PRIO_ABORT,
+                            g_core_pool_mem, sizeof(g_core_pool_mem)) == CAN_STATUS_OK);
+    can_tx_register_callback(&core, on_tx_event, NULL);
+    reset_events();
+
+    can_frame_t f_same1 = { .can_id = 0x200, .can_dlc = 1, .data = {0x11}, .flags = 0, .timestamp_us = 10 };
+    can_frame_t f_same2 = { .can_id = 0x200, .can_dlc = 1, .data = {0x22}, .flags = 0, .timestamp_us = 20 };
+    can_frame_t f_high  = { .can_id = 0x050, .can_dlc = 1, .data = {0x99}, .flags = 0, .timestamp_us = 30 };
+
+    /* 1. f_same1 loads directly into idle hardware */
+    assert(can_tx_enqueue(&core, &f_same1) == CAN_STATUS_OK);
+    assert(mock.last_tx_frame.can_id == 0x200 && mock.last_tx_frame.data[0] == 0x11);
+
+    /* 2. f_same2 waits in software queue with same CAN ID */
+    assert(can_tx_enqueue(&core, &f_same2) == CAN_STATUS_OK);
+    assert(mock.at_count == 0);
+
+    /* 3. Urgent f_high triggers abort on f_same1 */
+    assert(can_tx_enqueue(&core, &f_high) == CAN_STATUS_OK);
+    assert(mock.at_count == 1);
+    assert(core.state == CAN_TX_STATE_ABORT_PENDING);
+
+    /* 4. Clean abort preserves f_same1 ahead of f_same2 while loading f_high */
+    mock_sja1000_trigger_abort_clean(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x050);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x200 && mock.last_tx_frame.data[0] == 0x11);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x200 && mock.last_tx_frame.data[0] == 0x22);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(core.state == CAN_TX_STATE_IDLE);
+
+    printf("  -> PASS\n");
+}
+
 int main(void)
 {
     printf("=== Starting CAN TX Core Unit Tests ===\n");
@@ -350,6 +402,7 @@ int main(void)
     test_tx_policy_prio_abort_clean();
     test_tx_policy_prio_abort_too_late();
     test_frame_encoding();
+    test_tx_policy_prio_abort_same_id_order();
     printf("=== All CAN TX Core Unit Tests PASSED ===\n");
     return 0;
 }

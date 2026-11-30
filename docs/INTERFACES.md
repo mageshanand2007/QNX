@@ -66,7 +66,7 @@ Per the Philips/NXP SJA1000 datasheet, register addresses and bitfields in **Pel
 | `0x07` | `BTR1`| Bus Timing 1 | `[3:0]` TSEG1, `[6:4]` TSEG2, `[7]` SAM (Sampling) |
 | `0x08` | `OCR` | Output Control | Pin configuration for TX0/TX1 |
 | `0x0B` | `ALC` | Arbitration Lost Capture | `[4:0]` Bit position where arbitration was lost |
-| `0x0C` | `ECC` | Error Code Capture | `[4:0]` Segment code, `[5]` Direction (0=TX, 1=RX), `[7:6]` Error type |
+| `0x0C` | `ECC` | Error Code Capture | `[4:0]` Segment code, `[5]` Direction (1=TX, 0=RX), `[7:6]` Error type |
 | `0x0E` | `RXERR`| RX Error Counter | `[7:0]` RX error count |
 | `0x0F` | `TXERR`| TX Error Counter | `[7:0]` TX error count |
 | `0x10`-`0x1C` | `TXB` | Transmit Buffer Window | 13-byte transmit buffer layout (Frame Info, ID, Data) |

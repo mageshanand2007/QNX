@@ -152,7 +152,9 @@ can_status_t can_tx_enqueue(can_tx_core_t *core, const can_frame_t *frame)
     if (core->state == CAN_TX_STATE_IDLE) {
         uint8_t sr = core->hal.read_reg(core->hal.user_ctx, SJA1000_REG_SR);
         if ((sr & SJA1000_SR_TBS) != 0) {
-            core->hw_frame_seq = 0;
+            core->hw_frame_seq = (core->policy == CAN_TX_POLICY_FIFO)
+                                     ? 0u
+                                     : core->prio_queue.next_seq++;
             hw_load_and_transmit(core, slot);
             return CAN_STATUS_OK;
         }
