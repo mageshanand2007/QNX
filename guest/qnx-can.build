@@ -1,0 +1,99 @@
+# Minimal QNX 8.0 x86_64 Multiboot IFS for QEMU (-kernel build/qnx/qnx-can.ifs)
+# Build with: mkifs -r %QNX_TARGET%/x86_64 guest/qnx-can.build build/qnx/qnx-can.ifs
+
+[image=20m]
+[virtual=x86_64,multiboot] .bootstrap = {
+    startup-x86 -D8250..115200 -zz
+    PATH=/proc/boot:/bin:/sbin:/usr/bin:/usr/sbin
+    LD_LIBRARY_PATH=/proc/boot:/lib:/usr/lib:/lib/dll
+    PCI_HW_MODULE=/lib/dll/pci/pci_hw-Intel_x86.so
+    PCI_SLOG_MODULE=/lib/dll/pci/pci_slog2.so
+    [+keeplinked uid=0 gid=0 perms=0700] LDQNX=/proc/boot/ldqnx-64.so.2 procnto-smp-instr -v
+}
+
+[+script] .script = {
+    display_msg "=== QNX 8.0 Timed CAN Bench Booting ==="
+
+    slogger2 &
+    waitfor /dev/slog2 2
+
+    devc-ser8250 -u1 0x3f8,4 &
+    waitfor /dev/ser1 2
+    reopen /dev/ser1
+
+    display_msg "Starting pci-server..."
+    pci-server --aspace-enable --config=/proc/boot/pci_server.cfg &
+    waitfor /dev/pci/server_id_1 5
+    slog2info
+
+    display_msg "Starting dev-can-sja1000 (PRIO+ABORT)..."
+    dev-can-sja1000 -p prio_abort -v &
+    waitfor /dev/can0/tx0 3
+
+    display_msg "Running can-bench-workload..."
+    can-bench-workload -d /dev/can0/tx0 -n 6
+
+    display_msg "=== QNX_CAN_BENCH_DONE ==="
+    [+session] ksh
+}
+
+[type=link] /bin/sh=/proc/boot/ksh
+[type=link] /dev/console=/dev/ser1
+
+# Dynamic linker & shared libraries
+ldqnx-64.so.2=${QNX_TARGET}/x86_64/usr/lib/ldqnx-64.so.2
+[type=link] /usr/lib/ldqnx-64.so.2=/proc/boot/ldqnx-64.so.2
+libc.so
+libgcc_s.so.1
+libm.so
+libslog2.so
+libslog2parse.so
+libsecpol.so
+libpci.so
+libpci_hw_common.so
+
+[perms=0444] pci_hw.cfg = {
+[interrupts]
+B0:D4:F0    A    11
+}
+
+[perms=0444] pci_server.cfg = {
+[buscfg]
+PCI_SERVER_BUSCFG_MODULE=/lib/dll/pci/pci_server-buscfg-generic.so
+DO_BUS_CONFIG=no
+
+[envars]
+PCI_SLOG_MODULE=/lib/dll/pci/pci_slog2.so
+PCI_DEBUG_MODULE=/lib/dll/pci/pci_debug2.so
+PCI_HW_MODULE=/lib/dll/pci/pci_hw-Intel_x86.so
+PCI_HW_CONFIG_FILE=/proc/boot/pci_hw.cfg
+}
+
+/lib/dll/pci/pci_hw-Intel_x86.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_hw-Intel_x86.so
+/lib/dll/pci/pci_slog2.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_slog2.so
+/lib/dll/pci/pci_server-buscfg-generic.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_server-buscfg-generic.so
+/lib/dll/pci/pci_server-namespace.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_server-namespace.so
+/lib/dll/pci/pci_server-enable_features.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_server-enable_features.so
+/lib/dll/pci/pci_server-event_handler.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_server-event_handler.so
+/lib/dll/pci/pci_server-error_event_handler.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_server-error_event_handler.so
+/lib/dll/pci/pci_strings.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_strings.so
+/lib/dll/pci/pci_bkwd_compat.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_bkwd_compat.so
+/lib/dll/pci/pci_debug2.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_debug2.so
+/lib/dll/pci/pci_cap-0x01.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_cap-0x01.so
+/lib/dll/pci/pci_cap-0x05.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_cap-0x05.so
+/lib/dll/pci/pci_cap-0x10.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_cap-0x10.so
+/lib/dll/pci/pci_cap-0x11.so=${QNX_TARGET}/x86_64/lib/dll/pci/pci_cap-0x11.so
+
+slogger2
+slog2info
+devc-ser8250
+pci-server
+pci-tool
+ksh
+pidin
+on
+[type=link] waitfor=on
+
+# Project QNX binaries
+dev-can-sja1000=../build/qnx/dev-can-sja1000
+can-bench-workload=../build/qnx/can-bench-workload
