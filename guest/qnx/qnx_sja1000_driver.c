@@ -207,6 +207,35 @@ static int qnx_can_devctl(CANDEV *cdev, io_devctl_t *msg)
         return -1;
     }
 
+    if ((uint32_t)msg->i.dcmd == (uint32_t)CAN_DEVCTL_SET_PRIO) {
+        const uint32_t *pval = (const uint32_t *)_DEVCTL_DATA(msg->i);
+        can_tx_policy_t next_policy = (can_tx_policy_t)(*pval);
+        if (next_policy > CAN_TX_POLICY_PRIO_ABORT) {
+            errno = EINVAL;
+            return -1;
+        }
+        sja1000_hal_t hal = {
+            .user_ctx = g_ctx,
+            .read_reg = qnx_hal_read_reg,
+            .write_reg = qnx_hal_write_reg,
+        };
+        pthread_mutex_lock(&g_ctx->lock);
+        can_status_t ist = can_tx_core_init(&g_ctx->core, &hal, next_policy,
+                                            g_ctx->pool_mem, sizeof(g_ctx->pool_mem));
+        if (ist == CAN_STATUS_OK) {
+            can_tx_register_callback(&g_ctx->core, qnx_tx_event_cb, g_ctx);
+            g_ctx->tx_complete_count = 0u;
+            g_ctx->tx_abort_count = 0u;
+            g_ctx->tx_error_count = 0u;
+        }
+        pthread_mutex_unlock(&g_ctx->lock);
+        if (ist != CAN_STATUS_OK) {
+            errno = EIO;
+            return -1;
+        }
+        return EOK;
+    }
+
     if ((uint32_t)msg->i.dcmd == (uint32_t)CAN_DEVCTL_GET_STATS) {
         CAN_DEVCTL_STATS *dstats = (CAN_DEVCTL_STATS *)_DEVCTL_DATA(msg->o);
         can_tx_stats_t cstats;
@@ -219,6 +248,15 @@ static int qnx_can_devctl(CANDEV *cdev, io_devctl_t *msg)
         dstats->transmitted_frames = cstats.frames_transmitted;
         dstats->total_interrupts = (uint32_t)(g_ctx->tx_complete_count + g_ctx->tx_error_count);
         dstats->tx_interrupts = (uint32_t)g_ctx->tx_complete_count;
+        /* Report policy abort/arbitration telemetry on console */
+        if (g_ctx->verbosity > 0) {
+            printf("{\"ev\":\"driver_stats\",\"policy\":%d,\"enqueued\":%u,\"tx\":%u,"
+                   "\"abort_req\":%u,\"abort_ok\":%u,\"abort_late\":%u,\"arb_lost\":%u}\n",
+                   (int)g_ctx->core.policy, cstats.frames_enqueued, cstats.frames_transmitted,
+                   cstats.abort_requests_issued, cstats.aborts_successful,
+                   cstats.aborts_too_late, cstats.arbitration_losses);
+            fflush(stdout);
+        }
         return (int)sizeof(*dstats);
     }
 

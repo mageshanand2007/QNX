@@ -1,0 +1,727 @@
+diff --git a/hw/net/can/can_sja1000.c b/hw/net/can/can_sja1000.c
+index 6694d7b..adba8c6 100644
+--- a/hw/net/can/can_sja1000.c
++++ b/hw/net/can/can_sja1000.c
+@@ -51,6 +51,7 @@
+ 
+ static void can_sja_software_reset(CanSJA1000State *s)
+ {
++    can_bus_cancel_client(&s->bus_client);
+     s->mode        &= ~0x31;
+     s->mode        |= 0x01;
+     s->status_pel  &= ~0x37;
+@@ -64,6 +65,8 @@ static void can_sja_software_reset(CanSJA1000State *s)
+ void can_sja_hardware_reset(CanSJA1000State *s)
+ {
+     /* Reset by hardware, p10 */
++    can_bus_cancel_client(&s->bus_client);
++    s->alc         = 0x00;
+     s->mode        = 0x01;
+     s->status_pel  = 0x3c;
+     s->interrupt_pel = 0x00;
+@@ -480,25 +483,25 @@ void can_sja_mem_write(CanSJA1000State *s, hwaddr addr, uint64_t val,
+                     can_display_msg("[cansja]: Tx request " , &frame);
+                 }
+ 
+-                /*
+-                 * Clear transmission complete status,
+-                 * and Transmit Buffer Status.
+-                 * write to the backends.
+-                 */
+-                s->status_pel &= ~(3 << 2);
++                if (can_bus_is_timed(s->bus_client.bus)) {
++                    s->status_pel &= ~(3 << 2); /* TBS=0, TCS=0 */
++                    s->status_pel |= (1 << 5);  /* TS=1 */
++                    can_bus_submit_timed(&s->bus_client, &frame);
++                } else {
++                    s->status_pel &= ~(3 << 2);
+ 
+-                can_bus_client_send(&s->bus_client, &frame, 1);
++                    can_bus_client_send(&s->bus_client, &frame, 1);
+ 
+-                /*
+-                 * Set transmission complete status
+-                 * and Transmit Buffer Status.
+-                 */
+-                s->status_pel |= (3 << 2);
+-
+-                /* Clear transmit status. */
+-                s->status_pel &= ~(1 << 5);
+-                s->interrupt_pel |= 0x02;
+-                can_sja_update_pel_irq(s);
++                    s->status_pel |= (3 << 2);
++                    s->status_pel &= ~(1 << 5);
++                    s->interrupt_pel |= 0x02;
++                    can_sja_update_pel_irq(s);
++                }
++            }
++            if (0x02 & val) { /* Abort transmission (CMR.AT). */
++                if (can_bus_is_timed(s->bus_client.bus)) {
++                    can_bus_request_abort(&s->bus_client);
++                }
+             }
+             if (0x04 & val) { /* Release Receive Buffer */
+                 if (s->rxmsg_cnt <= 0) {
+@@ -695,7 +698,13 @@ uint64_t can_sja_mem_read(CanSJA1000State *s, hwaddr addr, unsigned size)
+                  * not supported for now.
+                  */
+         case 9: /* Test. */
+-        case 10 ... 15: /* Reserved */
++        case 10:
++            temp = 0x00;
++            break;
++        case SJA_ALC:
++            temp = s->alc;
++            break;
++        case 12 ... 15:
+             temp = 0x00;
+             break;
+ 
+@@ -888,9 +897,33 @@ ssize_t can_sja_receive(CanBusClientState *client, const qemu_can_frame *frames,
+     return 1;
+ }
+ 
++static void can_sja_timed_tx_done(CanBusClientState *client,
++                                  int status,
++                                  uint8_t alc_bit)
++{
++    CanSJA1000State *s = container_of(client, CanSJA1000State, bus_client);
++
++    s->status_pel |= (1 << 2);   /* TBS = 1 (buffer released) */
++    s->status_pel &= ~(1 << 5);  /* TS = 0 */
++
++    if (status == CAN_TIMED_TX_OK) {
++        s->status_pel |= (1 << 3);  /* TCS = 1 */
++    } else {
++        s->status_pel &= ~(1 << 3); /* TCS = 0 */
++        if (status == CAN_TIMED_TX_ARB_LOST) {
++            s->alc = alc_bit;
++            s->interrupt_pel |= 0x40; /* IR.ALI */
++        }
++    }
++
++    s->interrupt_pel |= 0x02; /* IR.TI */
++    can_sja_update_pel_irq(s);
++}
++
+ static CanBusClientInfo can_sja_bus_client_info = {
+     .can_receive = can_sja_can_receive,
+     .receive = can_sja_receive,
++    .timed_tx_done = can_sja_timed_tx_done,
+ };
+ 
+ 
+diff --git a/hw/net/can/can_sja1000.h b/hw/net/can/can_sja1000.h
+index 7ca9cd6..31114c4 100644
+--- a/hw/net/can/can_sja1000.h
++++ b/hw/net/can/can_sja1000.h
+@@ -44,6 +44,7 @@ typedef struct CanSJA1000State {
+     uint8_t         status_pel;    /* 2  .. Status register, p15 */
+     uint8_t         interrupt_pel; /* 3  .. Interrupt register */
+     uint8_t         interrupt_en;  /* 4  .. Interrupt Enable register */
++    uint8_t         alc;           /* 11 .. Arbitration Lost Capture */
+     uint8_t         rxmsg_cnt;     /* 29 .. RX message counter. DS-p49 */
+     uint8_t         rxbuf_start;   /* 30 .. RX buffer start address, DS-p49 */
+     uint8_t         clock;         /* 31 .. Clock Divider register, DS-p55 */
+diff --git a/include/net/can_emu.h b/include/net/can_emu.h
+index 6f9b206..2bcaef7 100644
+--- a/include/net/can_emu.h
++++ b/include/net/can_emu.h
+@@ -87,10 +87,17 @@ typedef struct qemu_can_filter {
+ typedef struct CanBusClientState CanBusClientState;
+ typedef struct CanBusState CanBusState;
+ 
++typedef enum CanTimedTxStatus {
++    CAN_TIMED_TX_OK = 0,
++    CAN_TIMED_TX_ABORT_CLEAN = 1,
++    CAN_TIMED_TX_ARB_LOST = 2,
++} CanTimedTxStatus;
++
+ typedef struct CanBusClientInfo {
+     bool (*can_receive)(CanBusClientState *);
+     ssize_t (*receive)(CanBusClientState *,
+         const struct qemu_can_frame *frames, size_t frames_cnt);
++    void (*timed_tx_done)(CanBusClientState *client, int status, uint8_t alc_bit);
+ } CanBusClientInfo;
+ 
+ struct CanBusClientState {
+@@ -103,6 +110,12 @@ struct CanBusClientState {
+     char *name;
+     void (*destructor)(CanBusClientState *);
+     bool fd_mode;
++
++    /* Timed CAN bus per-client TX state (active when bus->bitrate > 0) */
++    bool tx_pending;
++    bool abort_pending;
++    uint64_t tx_seq;
++    qemu_can_frame pending_frame;
+ };
+ 
+ #define TYPE_CAN_BUS "can-bus"
+@@ -118,6 +131,12 @@ ssize_t can_bus_client_send(CanBusClientState *,
+                             const struct qemu_can_frame *frames,
+                             size_t frames_cnt);
+ 
++bool can_bus_is_timed(CanBusState *bus);
++int can_bus_submit_timed(CanBusClientState *client,
++                         const struct qemu_can_frame *frame);
++void can_bus_request_abort(CanBusClientState *client);
++void can_bus_cancel_client(CanBusClientState *client);
++
+ int can_bus_client_set_filters(CanBusClientState *,
+                                const struct qemu_can_filter *filters,
+                                size_t filters_cnt);
+diff --git a/net/can/can_core.c b/net/can/can_core.c
+index 0115d78..7540961 100644
+--- a/net/can/can_core.c
++++ b/net/can/can_core.c
+@@ -1,11 +1,9 @@
+ /*
+- * CAN common CAN bus emulation support
++ * CAN common CAN bus emulation support (with optional QEMU_CLOCK_VIRTUAL timing)
+  *
+  * Copyright (c) 2013-2014 Jin Yang
+  * Copyright (c) 2014-2018 Pavel Pisa
+  *
+- * Initial development supported by Google GSoC 2013 from RTEMS project slot
+- *
+  * Permission is hereby granted, free of charge, to any person obtaining a copy
+  * of this software and associated documentation files (the "Software"), to deal
+  * in the Software without restriction, including without limitation the rights
+@@ -29,37 +27,34 @@
+ #include "chardev/char.h"
+ #include "qemu/module.h"
+ #include "qemu/sockets.h"
++#include "qemu/timer.h"
+ #include "qapi/error.h"
+ #include "net/can_emu.h"
+ #include "qom/object_interfaces.h"
+ 
+-/* CAN DLC to real data length conversion helpers */
+-
+ static const uint8_t dlc2len[] = {
+     0, 1, 2, 3, 4, 5, 6, 7,
+     8, 12, 16, 20, 24, 32, 48, 64
+ };
+ 
+-/* get data length from can_dlc with sanitized can_dlc */
+ uint8_t can_dlc2len(uint8_t can_dlc)
+ {
+     return dlc2len[can_dlc & 0x0F];
+ }
+ 
+ static const uint8_t len2dlc[] = {
+-    0, 1, 2, 3, 4, 5, 6, 7, 8,                              /* 0 - 8 */
+-    9, 9, 9, 9,                                             /* 9 - 12 */
+-    10, 10, 10, 10,                                         /* 13 - 16 */
+-    11, 11, 11, 11,                                         /* 17 - 20 */
+-    12, 12, 12, 12,                                         /* 21 - 24 */
+-    13, 13, 13, 13, 13, 13, 13, 13,                         /* 25 - 32 */
+-    14, 14, 14, 14, 14, 14, 14, 14,                         /* 33 - 40 */
+-    14, 14, 14, 14, 14, 14, 14, 14,                         /* 41 - 48 */
+-    15, 15, 15, 15, 15, 15, 15, 15,                         /* 49 - 56 */
+-    15, 15, 15, 15, 15, 15, 15, 15                          /* 57 - 64 */
++    0, 1, 2, 3, 4, 5, 6, 7, 8,
++    9, 9, 9, 9,
++    10, 10, 10, 10,
++    11, 11, 11, 11,
++    12, 12, 12, 12,
++    13, 13, 13, 13, 13, 13, 13, 13,
++    14, 14, 14, 14, 14, 14, 14, 14,
++    14, 14, 14, 14, 14, 14, 14, 14,
++    15, 15, 15, 15, 15, 15, 15, 15,
++    15, 15, 15, 15, 15, 15, 15, 15
+ };
+ 
+-/* map the sanitized data length to an appropriate data length code */
+ uint8_t can_len2dlc(uint8_t len)
+ {
+     if (unlikely(len > 64)) {
+@@ -73,18 +68,408 @@ struct CanBusState {
+     Object object;
+ 
+     QTAILQ_HEAD(, CanBusClientState) clients;
++
++    /* Timed bus properties: bitrate=0 preserves legacy instant delivery */
++    uint32_t bitrate;
++    uint32_t bg_burst;
++    char *trace_file;
++    FILE *trace_fp;
++
++    /* Timed bus scheduler state (QEMU_CLOCK_VIRTUAL) */
++    QEMUTimer *timer;
++    bool bus_busy;
++    bool in_arbitration;
++    int64_t arb_end_ns;
++    int64_t tx_end_ns;
++    CanBusClientState *active_client;
++    qemu_can_frame active_frame;
++    uint64_t next_seq;
++
++    /* Scripted background station for deterministic bus contention */
++    CanBusClientState bg_client;
++    uint32_t bg_remaining;
++    bool bg_started;
+ };
+ 
++static uint64_t can_bus_arb_key(const qemu_can_frame *f)
++{
++    bool eff = (f->can_id & QEMU_CAN_EFF_FLAG) != 0;
++    bool rtr = (f->can_id & QEMU_CAN_RTR_FLAG) != 0;
++    uint32_t id = f->can_id & (eff ? QEMU_CAN_EFF_MASK : QEMU_CAN_SFF_MASK);
++    uint32_t base_id = eff ? ((id >> 18) & 0x7FFu) : (id & 0x7FFu);
++    uint32_t ext_id = eff ? (id & 0x3FFFFu) : 0u;
++    uint64_t key = ((uint64_t)base_id << 21);
++    if (!eff) {
++        key |= ((uint64_t)(rtr ? 1u : 0u) << 20);
++    } else {
++        key |= (1ULL << 20) | (1ULL << 19) | ((uint64_t)ext_id << 1) | (rtr ? 1ULL : 0ULL);
++    }
++    return key;
++}
++
++static void can_bus_frame_timing_ns(const CanBusState *bus,
++                                    const qemu_can_frame *frame,
++                                    int64_t *arb_ns,
++                                    int64_t *total_ns)
++{
++    uint32_t rate = bus->bitrate ? bus->bitrate : 500000u;
++    int64_t bit_ns = (int64_t)((1000000000ULL + rate - 1ULL) / rate);
++    uint8_t dlen = can_dlc2len(frame->can_dlc);
++    bool eff = (frame->can_id & QEMU_CAN_EFF_FLAG) != 0;
++    bool rtr = (frame->can_id & QEMU_CAN_RTR_FLAG) != 0;
++    uint32_t data_bytes = rtr ? 0u : (dlen > 8u ? 8u : dlen);
++    uint32_t bits;
++    uint32_t arb_bits;
++
++    if (bit_ns < 1) {
++        bit_ns = 1;
++    }
++
++    if (eff) {
++        bits = 67u + 8u * data_bytes + (54u + 8u * data_bytes) / 4u;
++        arb_bits = 33u;
++    } else {
++        bits = 47u + 8u * data_bytes + (34u + 8u * data_bytes) / 4u;
++        arb_bits = 13u;
++    }
++
++    *arb_ns = (int64_t)arb_bits * bit_ns;
++    *total_ns = (int64_t)bits * bit_ns;
++}
++
++static void can_bus_trace(CanBusState *bus,
++                          const char *ev,
++                          const char *node,
++                          const qemu_can_frame *frame,
++                          int64_t now_ns)
++{
++    uint32_t id;
++    if (!bus->trace_file || !bus->trace_file[0]) {
++        return;
++    }
++    if (!bus->trace_fp) {
++        bus->trace_fp = fopen(bus->trace_file, "w");
++        if (!bus->trace_fp) {
++            return;
++        }
++        setvbuf(bus->trace_fp, NULL, _IOLBF, 0);
++    }
++    id = frame ? (frame->can_id & QEMU_CAN_EFF_MASK) : 0u;
++    fprintf(bus->trace_fp,
++            "{\"t_ns\":%" PRId64 ",\"ev\":\"%s\",\"node\":\"%s\",\"id\":%u,\"dlc\":%u}\n",
++            now_ns, ev, node, id, frame ? frame->can_dlc : 0u);
++}
++
++static void can_bus_deliver(CanBusState *bus,
++                            CanBusClientState *sender,
++                            const qemu_can_frame *frame)
++{
++    CanBusClientState *peer;
++    QTAILQ_FOREACH(peer, &bus->clients, next) {
++        if (peer == sender) {
++            continue;
++        }
++        if (peer->info && peer->info->can_receive && peer->info->can_receive(peer)) {
++            peer->info->receive(peer, frame, 1);
++        }
++    }
++}
++
++static CanBusClientState *can_bus_pick_best(CanBusState *bus)
++{
++    CanBusClientState *best = NULL;
++    uint64_t best_key = UINT64_MAX;
++    CanBusClientState *c;
++
++    QTAILQ_FOREACH(c, &bus->clients, next) {
++        uint64_t key;
++        if (!c->tx_pending) {
++            continue;
++        }
++        key = can_bus_arb_key(&c->pending_frame);
++        if (best == NULL || key < best_key ||
++            (key == best_key && c->tx_seq < best->tx_seq)) {
++            best = c;
++            best_key = key;
++        }
++    }
++
++    if (bus->bg_client.tx_pending) {
++        uint64_t key = can_bus_arb_key(&bus->bg_client.pending_frame);
++        if (best == NULL || key < best_key ||
++            (key == best_key && bus->bg_client.tx_seq < best->tx_seq)) {
++            best = &bus->bg_client;
++        }
++    }
++
++    return best;
++}
++
++static void can_bus_start_next_round(CanBusState *bus, int64_t now_ns)
++{
++    CanBusClientState *best = can_bus_pick_best(bus);
++    int64_t arb_ns = 0;
++    int64_t total_ns = 0;
++
++    if (!best) {
++        bus->bus_busy = false;
++        bus->in_arbitration = false;
++        bus->active_client = NULL;
++        return;
++    }
++
++    best->tx_pending = false;
++    bus->bus_busy = true;
++    bus->in_arbitration = true;
++    bus->active_client = best;
++    bus->active_frame = best->pending_frame;
++
++    can_bus_frame_timing_ns(bus, &bus->active_frame, &arb_ns, &total_ns);
++    bus->arb_end_ns = now_ns + arb_ns;
++    bus->tx_end_ns = now_ns + total_ns;
++
++    can_bus_trace(bus, "arb_start",
++                  best == &bus->bg_client ? "bg" : (best->name ? best->name : "dut"),
++                  &bus->active_frame, now_ns);
++    timer_mod(bus->timer, bus->arb_end_ns);
++}
++
++static void can_bus_timer_cb(void *opaque)
++{
++    CanBusState *bus = opaque;
++    int64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (!bus->bus_busy || !bus->active_client) {
++        return;
++    }
++
++    if (bus->in_arbitration) {
++        CanBusClientState *challenger = can_bus_pick_best(bus);
++        if (challenger) {
++            uint64_t active_key = can_bus_arb_key(&bus->active_frame);
++            uint64_t chal_key = can_bus_arb_key(&challenger->pending_frame);
++            if (chal_key < active_key) {
++                CanBusClientState *loser = bus->active_client;
++                const char *loser_name = (loser == &bus->bg_client) ? "bg" :
++                                         (loser->name ? loser->name : "dut");
++                can_bus_trace(bus, "arb_lost", loser_name, &bus->active_frame, now_ns);
++                if (loser != &bus->bg_client && loser->abort_pending &&
++                    loser->info && loser->info->timed_tx_done) {
++                    loser->abort_pending = false;
++                    loser->info->timed_tx_done(loser, CAN_TIMED_TX_ARB_LOST, 12);
++                } else {
++                    loser->pending_frame = bus->active_frame;
++                    loser->tx_pending = true;
++                }
++                bus->active_client = NULL;
++                bus->in_arbitration = false;
++                bus->bus_busy = false;
++                can_bus_start_next_round(bus, now_ns);
++                return;
++            }
++        }
++
++        bus->in_arbitration = false;
++        can_bus_trace(bus, "arb_win",
++                      bus->active_client == &bus->bg_client ? "bg" :
++                      (bus->active_client->name ? bus->active_client->name : "dut"),
++                      &bus->active_frame, now_ns);
++        timer_mod(bus->timer, bus->tx_end_ns);
++        return;
++    }
++
++    /* Transmission finished at tx_end_ns */
++    {
++        CanBusClientState *done = bus->active_client;
++        qemu_can_frame done_frame = bus->active_frame;
++        const char *done_name = (done == &bus->bg_client) ? "bg" :
++                                (done->name ? done->name : "dut");
++
++        bus->active_client = NULL;
++        bus->bus_busy = false;
++        bus->in_arbitration = false;
++
++        can_bus_deliver(bus, done, &done_frame);
++        can_bus_trace(bus, "tx_done", done_name, &done_frame, now_ns);
++
++        if (done != &bus->bg_client) {
++            done->abort_pending = false;
++            if (done->info && done->info->timed_tx_done) {
++                done->info->timed_tx_done(done, CAN_TIMED_TX_OK, 0);
++            }
++        } else if (bus->bg_remaining > 0) {
++            uint32_t idx = bus->bg_burst - bus->bg_remaining;
++            bus->bg_remaining--;
++            memset(&bus->bg_client.pending_frame, 0, sizeof(qemu_can_frame));
++            bus->bg_client.pending_frame.can_id = 0x300u + idx;
++            bus->bg_client.pending_frame.can_dlc = 8u;
++            bus->bg_client.tx_seq = ++bus->next_seq;
++            bus->bg_client.tx_pending = true;
++        }
++
++        can_bus_start_next_round(bus, now_ns);
++    }
++}
++
++bool can_bus_is_timed(CanBusState *bus)
++{
++    return bus != NULL && bus->bitrate > 0;
++}
++
++int can_bus_submit_timed(CanBusClientState *client,
++                         const qemu_can_frame *frame)
++{
++    CanBusState *bus = client ? client->bus : NULL;
++    int64_t now_ns;
++
++    if (!bus || bus->bitrate == 0 || !frame) {
++        return -1;
++    }
++
++    if (!bus->timer) {
++        bus->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, can_bus_timer_cb, bus);
++    }
++
++    now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    client->pending_frame = *frame;
++    client->tx_seq = ++bus->next_seq;
++    client->abort_pending = false;
++    client->tx_pending = true;
++
++    can_bus_trace(bus, "submit", client->name ? client->name : "dut", frame, now_ns);
++
++    /* Kick off synthetic low-prio background contention on first DUT submit */
++    if (!bus->bg_started && bus->bg_burst > 0) {
++        bus->bg_started = true;
++        bus->bg_remaining = bus->bg_burst - 1u;
++        memset(&bus->bg_client.pending_frame, 0, sizeof(qemu_can_frame));
++        bus->bg_client.pending_frame.can_id = 0x300u;
++        bus->bg_client.pending_frame.can_dlc = 8u;
++        bus->bg_client.tx_seq = ++bus->next_seq;
++        bus->bg_client.tx_pending = true;
++        can_bus_trace(bus, "bg_inject", "bg", &bus->bg_client.pending_frame, now_ns);
++    }
++
++    if (!bus->bus_busy) {
++        can_bus_start_next_round(bus, now_ns);
++    }
++
++    return 0;
++}
++
++void can_bus_request_abort(CanBusClientState *client)
++{
++    CanBusState *bus = client ? client->bus : NULL;
++    int64_t now_ns;
++
++    if (!can_bus_is_timed(bus)) {
++        return;
++    }
++
++    now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (client->tx_pending) {
++        client->tx_pending = false;
++        client->abort_pending = false;
++        can_bus_trace(bus, "abort_clean_queued",
++                      client->name ? client->name : "dut",
++                      &client->pending_frame, now_ns);
++        if (client->info && client->info->timed_tx_done) {
++            client->info->timed_tx_done(client, CAN_TIMED_TX_ABORT_CLEAN, 0);
++        }
++        return;
++    }
++
++    if (bus->bus_busy && bus->active_client == client) {
++        if (bus->in_arbitration && now_ns < bus->arb_end_ns) {
++            qemu_can_frame aborted = bus->active_frame;
++            timer_del(bus->timer);
++            bus->bus_busy = false;
++            bus->in_arbitration = false;
++            bus->active_client = NULL;
++            client->abort_pending = false;
++            can_bus_trace(bus, "abort_clean_arb",
++                          client->name ? client->name : "dut",
++                          &aborted, now_ns);
++            if (client->info && client->info->timed_tx_done) {
++                client->info->timed_tx_done(client, CAN_TIMED_TX_ABORT_CLEAN, 0);
++            }
++            can_bus_start_next_round(bus, now_ns);
++        } else {
++            client->abort_pending = true;
++            can_bus_trace(bus, "abort_late",
++                          client->name ? client->name : "dut",
++                          &bus->active_frame, now_ns);
++        }
++    }
++}
++
++void can_bus_cancel_client(CanBusClientState *client)
++{
++    CanBusState *bus = client ? client->bus : NULL;
++    if (!bus) {
++        return;
++    }
++    client->tx_pending = false;
++    client->abort_pending = false;
++    if (bus->active_client == client) {
++        if (bus->timer) {
++            timer_del(bus->timer);
++        }
++        bus->bus_busy = false;
++        bus->in_arbitration = false;
++        bus->active_client = NULL;
++    }
++}
++
++static char *can_bus_get_trace_file(Object *obj, Error **errp)
++{
++    CanBusState *bus = CAN_BUS(obj);
++    return g_strdup(bus->trace_file ? bus->trace_file : "");
++}
++
++static void can_bus_set_trace_file(Object *obj, const char *value, Error **errp)
++{
++    CanBusState *bus = CAN_BUS(obj);
++    if (bus->trace_fp) {
++        fclose(bus->trace_fp);
++        bus->trace_fp = NULL;
++    }
++    g_free(bus->trace_file);
++    bus->trace_file = g_strdup(value);
++}
++
+ static void can_bus_instance_init(Object *object)
+ {
+     CanBusState *bus = (CanBusState *)object;
+ 
+     QTAILQ_INIT(&bus->clients);
++    object_property_add_uint32_ptr(object, "bitrate", &bus->bitrate,
++                                   OBJ_PROP_FLAG_READWRITE);
++    object_property_add_uint32_ptr(object, "bg-burst", &bus->bg_burst,
++                                   OBJ_PROP_FLAG_READWRITE);
++}
++
++static void can_bus_instance_finalize(Object *object)
++{
++    CanBusState *bus = (CanBusState *)object;
++    if (bus->timer) {
++        timer_free(bus->timer);
++        bus->timer = NULL;
++    }
++    if (bus->trace_fp) {
++        fclose(bus->trace_fp);
++        bus->trace_fp = NULL;
++    }
++    g_free(bus->trace_file);
++    bus->trace_file = NULL;
+ }
+ 
+ int can_bus_insert_client(CanBusState *bus, CanBusClientState *client)
+ {
+     client->bus = bus;
++    client->tx_pending = false;
++    client->abort_pending = false;
+     QTAILQ_INSERT_TAIL(&bus->clients, client, next);
+     return 0;
+ }
+@@ -96,6 +481,7 @@ int can_bus_remove_client(CanBusClientState *client)
+         return 0;
+     }
+ 
++    can_bus_cancel_client(client);
+     QTAILQ_REMOVE(&bus->clients, client, next);
+     client->bus = NULL;
+     return 1;
+@@ -114,7 +500,6 @@ ssize_t can_bus_client_send(CanBusClientState *client,
+     QTAILQ_FOREACH(peer, &bus->clients, next) {
+         if (peer->info->can_receive(peer)) {
+             if (peer == client) {
+-                /* No loopback support for now */
+                 continue;
+             }
+             if (peer->info->receive(peer, frames, frames_cnt) > 0) {
+@@ -142,7 +527,6 @@ int can_bus_client_set_filters(CanBusClientState *client,
+     return 0;
+ }
+ 
+-
+ static bool can_bus_can_be_deleted(UserCreatable *uc)
+ {
+     return false;
+@@ -154,6 +538,9 @@ static void can_bus_class_init(ObjectClass *klass,
+     UserCreatableClass *uc_klass = USER_CREATABLE_CLASS(klass);
+ 
+     uc_klass->can_be_deleted = can_bus_can_be_deleted;
++    object_class_property_add_str(klass, "trace-file",
++                                  can_bus_get_trace_file,
++                                  can_bus_set_trace_file);
+ }
+ 
+ static const TypeInfo can_bus_info = {
+@@ -161,6 +548,7 @@ static const TypeInfo can_bus_info = {
+     .name = TYPE_CAN_BUS,
+     .instance_size = sizeof(CanBusState),
+     .instance_init = can_bus_instance_init,
++    .instance_finalize = can_bus_instance_finalize,
+     .class_init = can_bus_class_init,
+     .interfaces = (InterfaceInfo[]) {
+         { TYPE_USER_CREATABLE },
+diff --git a/qapi/qom.json b/qapi/qom.json
+index 28ce24c..59531a9 100644
+--- a/qapi/qom.json
++++ b/qapi/qom.json
+@@ -208,6 +208,24 @@
+   'returns': [ 'ObjectPropertyInfo' ],
+   'allow-preconfig': true }
+ 
++##
++# @CanBusProperties:
++#
++# Properties for can-bus objects.
++#
++# @bitrate: virtual bus bit rate in bits/second (0 = legacy instant mode)
++#
++# @bg-burst: synthetic background contention burst length
++#
++# @trace-file: optional NDJSON trace output file path
++#
++# Since: 9.2
++##
++{ 'struct': 'CanBusProperties',
++  'data': { '*bitrate': 'uint32',
++            '*bg-burst': 'uint32',
++            '*trace-file': 'str' } }
++
+ ##
+ # @CanHostSocketcanProperties:
+ #
+@@ -1163,6 +1181,7 @@
+       'authz-listfile':             'AuthZListFileProperties',
+       'authz-pam':                  'AuthZPAMProperties',
+       'authz-simple':               'AuthZSimpleProperties',
++      'can-bus':                    'CanBusProperties',
+       'can-host-socketcan':         { 'type': 'CanHostSocketcanProperties',
+                                       'if': 'CONFIG_LINUX' },
+       'colo-compare':               'ColoCompareProperties',
