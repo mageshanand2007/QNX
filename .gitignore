@@ -31,9 +31,14 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Compiled test binaries
 tests/sim/test_sja1000_sim
 tests/sim/test_sim_driver_integration
 tests/driver/test_frame_pool
 tests/driver/test_queue
 tests/driver/test_tx_core
-tests/host/

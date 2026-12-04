@@ -42,4 +42,4 @@ $(IFS_IMG): qnx-can.build $(DRV_BIN) $(WLD_BIN)
 	mkifs -r $(QNX_TARGET)/x86_64 qnx-can.build $@
 
 clean:
-	rm -rf $(OUT_DIR)
+	rm -rf $(OUT_DIR) *.sym
