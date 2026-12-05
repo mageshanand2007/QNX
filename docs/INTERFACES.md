@@ -164,6 +164,7 @@ typedef struct can_tx_stats {
     uint32_t aborts_too_late;        /**< SR.TBS=1 and SR.TCS=1 */
     uint32_t arbitration_losses;
     uint32_t pool_exhaustion_count;
+    uint32_t watchdog_resets;      /**< CMR.AT hangs recovered via soft reset */
     uint64_t max_queue_latency_us;
 } can_tx_stats_t;
 

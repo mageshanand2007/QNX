@@ -93,4 +93,12 @@ void can_tx_register_callback(can_tx_core_t    *core,
  */
 can_status_t can_tx_get_stats(const can_tx_core_t *core, can_tx_stats_t *stats);
 
+/**
+ * @brief Watchdog check for a stalled CMR.AT abort (decided: 10 ms virtual time).
+ *        If the abort has not resolved within 10000 us, perform soft recovery
+ *        (clean-abort semantics) and increment watchdog_resets.
+ * @return CAN_STATUS_OK if no recovery needed or recovery succeeded.
+ */
+can_status_t can_tx_watchdog_check(can_tx_core_t *core, uint64_t elapsed_us);
+
 #endif /* CAN_TX_CORE_H */

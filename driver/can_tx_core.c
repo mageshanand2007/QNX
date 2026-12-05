@@ -293,6 +293,47 @@ void can_tx_irq_handler(can_tx_core_t *core)
     }
 }
 
+can_status_t can_tx_watchdog_check(can_tx_core_t *core, uint64_t elapsed_us)
+{
+    if (core == NULL) {
+        return CAN_STATUS_ERR_INVALID;
+    }
+
+    /* Watchdog only applies while an abort is pending */
+    if (core->state != CAN_TX_STATE_ABORT_PENDING) {
+        return CAN_STATUS_OK;
+    }
+
+    /* 10 ms virtual-time threshold (decided) */
+    if (elapsed_us < 10000u) {
+        return CAN_STATUS_OK;
+    }
+
+    /* Soft recovery: treat as clean abort */
+    core->stats.watchdog_resets++;
+
+    if (core->hw_frame != NULL) {
+        if (core->policy == CAN_TX_POLICY_FIFO) {
+            can_fifo_push(&core->fifo_queue, core->hw_frame);
+        } else {
+            can_prio_push_with_seq(&core->prio_queue, core->hw_frame, core->hw_frame_seq);
+        }
+        core->hw_frame = NULL;
+    }
+
+    /* Load next pending frame or go idle */
+    uint64_t next_seq = 0;
+    can_frame_t *next = pop_next_frame(core, &next_seq);
+    if (next != NULL) {
+        core->hw_frame_seq = next_seq;
+        hw_load_and_transmit(core, next);
+    } else {
+        core->state = CAN_TX_STATE_IDLE;
+    }
+
+    return CAN_STATUS_OK;
+}
+
 void can_tx_register_callback(can_tx_core_t    *core,
                               can_tx_callback_t callback,
                               void             *user_data)
