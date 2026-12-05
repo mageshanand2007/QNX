@@ -251,10 +251,11 @@ static int qnx_can_devctl(CANDEV *cdev, io_devctl_t *msg)
         /* Report policy abort/arbitration telemetry on console */
         if (g_ctx->verbosity > 0) {
             printf("{\"ev\":\"driver_stats\",\"policy\":%d,\"enqueued\":%u,\"tx\":%u,"
-                   "\"abort_req\":%u,\"abort_ok\":%u,\"abort_late\":%u,\"arb_lost\":%u}\n",
+                   "\"abort_req\":%u,\"abort_ok\":%u,\"abort_late\":%u,\"arb_lost\":%u,\"wd_reset\":%u}\n",
+",
                    (int)g_ctx->core.policy, cstats.frames_enqueued, cstats.frames_transmitted,
                    cstats.abort_requests_issued, cstats.aborts_successful,
-                   cstats.aborts_too_late, cstats.arbitration_losses);
+                   cstats.aborts_too_late, cstats.arbitration_losses, cstats.watchdog_resets);
             fflush(stdout);
         }
         return (int)sizeof(*dstats);
@@ -279,6 +280,9 @@ static CANDEV *qnx_can_event_handler(void *const hdl, const int code)
 
     pthread_mutex_lock(&ctx->lock);
     can_tx_irq_handler(&ctx->core);
+
+    /* Watchdog: recover a stalled CMR.AT abort (decided 10 ms virtual time) */
+    can_tx_watchdog_check(&ctx->core, 10000u);
 
     /* Drain any RX buffer frame so RBS does not stall the controller */
     while ((qnx_hal_read_reg(ctx, SJA1000_REG_SR) & SJA1000_SR_RBS) != 0u) {

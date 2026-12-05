@@ -35,13 +35,20 @@ def ensure_ifs(rebuild: bool = False) -> Path:
     return ifs
 
 
-def run_live_qemu(bitrate: int, bg_burst: int, timeout_s: int, stream: bool) -> List[str]:
+def run_live_qemu(bitrate: int, bg_burst: int, timeout_s: int, stream: bool,
+               record: str = "", replay: str = "") -> List[str]:
     wsl_root = to_wsl_path(ROOT)
     trace_rel = "build/qnx/qemu-demo-bus.ndjson"
+    rr = ""
+    if record:
+        rr = f",rr=record,rrfile={record}"
+    elif replay:
+        rr = f",rr=replay,rrfile={replay}"
+    icount = f"-icount shift=auto{rr}"
     qemu_cmd = (
         f"cd '{wsl_root}' && "
         f"qemu-system-x86_64 -machine pc -cpu max -m 512M -smp 1 "
-        f"-nographic -no-reboot "
+        f"{icount} -nographic -no-reboot "
         f"-object can-bus,id=canbus0,bitrate={bitrate},bg-burst={bg_burst},trace-file={trace_rel} "
         f"-device kvaser_pci,canbus=canbus0 "
         f"-kernel build/qnx/qnx-can.ifs"
@@ -174,11 +181,14 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=25, help="Max wait seconds (default: 25)")
     parser.add_argument("--rebuild", action="store_true", help="Rebuild QNX IFS before booting")
     parser.add_argument("--quiet", action="store_true", help="Suppress raw QEMU serial boot log")
+    parser.add_argument("--record", default="", help="QEMU replay record file (WSL path) for deterministic capture")
+    parser.add_argument("--replay", default="", help="QEMU replay file to replay for bit-identical run")
     args = parser.parse_args()
 
     ensure_ifs(rebuild=args.rebuild)
     print(f"[DEMO] Booting QNX 8.0 on QEMU (bitrate={args.bitrate} bps, bg-burst={args.bg_burst})...")
-    lines = run_live_qemu(args.bitrate, args.bg_burst, args.timeout, stream=not args.quiet)
+    lines = run_live_qemu(args.bitrate, args.bg_burst, args.timeout, stream=not args.quiet,
+                          record=args.record, replay=args.replay)
     phases = parse_results(lines)
 
     print("\n=== QNX 8.0 Paired CAN Policy Comparison ===")
