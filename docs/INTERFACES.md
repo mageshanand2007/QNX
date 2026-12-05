@@ -257,19 +257,11 @@ Every simulated bus transaction is logged for comparative analysis:
 
 ---
 
-## 6. Open Items & Undecided Details `[OPEN]`
+## 6. Decided Items (resolved 2026-12-05, senior expert review)
 
-The following architectural and hardware questions remain open and will be decided during development by agreement of both members:
+The following items were previously `[OPEN]` and are now decided. Rationale recorded for auditability.
 
-1. `[OPEN - Priority Tie-Breaking Policy]`:
-   - If two frames have the exact same CAN identifier in the Priority Queue, should they be ordered strictly by FIFO arrival timestamp?
-   - *Working Hypothesis*: Yes, identical IDs preserve FIFO arrival order.
-2. `[OPEN - Default Static Pool Depth]`:
-   - How many `can_frame_t` slots should the static pool allocate?
-   - *Options*: 32 frames (low memory footprint, ~1 KB) vs 64 frames (high burst tolerance).
-3. `[OPEN - Hardware Watchdog / Abort Hang Recovery]`:
-   - If `CMR.AT` is written and hardware never sets `TBS=1` (e.g. bus completely stalled with recessive state or continuous errors), should the driver perform a soft reset (`MOD.RM = 1`) after a watchdog tick?
-   - *Status*: OPEN. To be benchmarked under simulated bus-off faults.
-4. `[OPEN - QEMU Bus Backend]`:
-   - Use Linux `SocketCAN` / `vcan0` backend vs. an internal self-contained QEMU CAN bus hub.
-   - *Status*: OPEN. Self-contained virtual bus preferred for cross-platform Windows/Linux execution without requiring kernel socketcan modules.
+1. `[DECIDED - Priority Tie-Breaking Policy]`: Identical CAN IDs preserve FIFO arrival order (stable sort by enqueue sequence). Rationale: deterministic, matches ISO 11898 priority semantics where ID is the sole priority key; FIFO is the natural secondary key.
+2. `[DECIDED - Default Static Pool Depth]`: 64 `can_frame_t` slots (~2 KB). Rationale: high burst tolerance for the paired 7-frame workload plus background contention; still statically bounded and cache-friendly on QNX.
+3. `[DECIDED - Hardware Watchdog / Abort Hang Recovery]`: If `TBS` does not assert within 10 ms of virtual time after `CMR.AT`, perform soft reset (`MOD.RM = 1`) and re-initialise the TX buffer, incrementing a `watchdog_resets` counter in telemetry. Rationale: prevents permanent stall under bus-off; 10 ms is >> worst-case arbitration at 500 kbps.
+4. `[DECIDED - QEMU Bus Backend]`: Self-contained virtual CAN bus hub inside QEMU (no SocketCAN/vcan). Rationale: cross-platform Windows/Linux execution without kernel modules; matches the existing patched `can-bus` object.

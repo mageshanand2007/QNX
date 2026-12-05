@@ -137,13 +137,9 @@ The core must handle the three possible outcomes of an abort command:
 
 ---
 
-## 5. Open Architectural Decisions `[OPEN]`
+## 5. Decided Architectural Decisions (resolved 2026-12-05, senior expert review)
 
-1. `[OPEN - Hardware Interface Type]`: Will SJA1000 be simulated as a PCI device (e.g. `kvaser_pci` / `pcm3680_pci`) or memory-mapped I/O (MMIO / ISA / platform bus)?
-   - *Status*: OPEN. The driver HAL abstracts this via `read_reg`/`write_reg` pointers.
-2. `[OPEN - Target Architecture]`: Is the QEMU target platform `x86_64`, `arm` (Cortex-M3/M4 or Cortex-A), or `riscv`?
-   - *Status*: OPEN. Core driver C code remains strictly architecture-independent.
-3. `[OPEN - Clock Frequency & Bit Rate]`: Default clock frequency (e.g. 16 MHz or 24 MHz) and default bus speed (500 kbps vs 1 Mbps).
-   - *Status*: OPEN. To be configured via `sja1000_init_timing()` in `docs/INTERFACES.md`.
-4. `[OPEN - Abort Watchdog Timeout]`: If hardware fails to set `TBS=1` within a defined interval after `CMR.AT`, what is the driver recovery procedure (soft reset vs. timeout error)?
-   - *Status*: OPEN.
+1. `[DECIDED - Hardware Interface Type]`: PCI device (`kvaser_pci`) on the QEMU `pc` machine. Rationale: matches the working QEMU setup and the patched `can-bus` model; HAL keeps the driver portable.
+2. `[DECIDED - Target Architecture]`: `x86_64` (QNX 8.0 on QEMU `pc`). Rationale: licensed QNX SDP 8.0 x86_64 target; QEMU TCG single-vCPU deterministic campaigns.
+3. `[DECIDED - Clock Frequency & Bit Rate]`: 16 MHz SJA1000 clock, default bus speed 500 kbps (configurable via `sja1000_init_timing()`). Rationale: industry-standard CAN default; 16 MHz gives integer TSEG divisors.
+4. `[DECIDED - Abort Watchdog Timeout]`: 10 ms virtual time, then soft reset (`MOD.RM = 1`) and TX-buffer re-init; counted in telemetry. Rationale: >> worst-case arbitration at 500 kbps; prevents permanent stall under bus-off.
