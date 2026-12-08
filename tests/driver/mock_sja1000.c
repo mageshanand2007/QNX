@@ -67,7 +67,25 @@ static void mock_write(void *user_ctx, uint8_t reg_offset, uint8_t val)
         return;
     }
 
+    if (reg_offset == SJA1000_REG_MOD) {
+        if ((val & SJA1000_MOD_RM) != 0) {
+            if ((mock->regs[SJA1000_REG_MOD] & SJA1000_MOD_RM) == 0) {
+                mock->reset_count++;
+            }
+            /* Soft reset releases TX buffer and clears TCS/TS (matches sim/sja1000.c) */
+            if (!mock->stuck_tbs) {
+                mock->regs[SJA1000_REG_SR] |= SJA1000_SR_TBS;
+            }
+            mock->regs[SJA1000_REG_SR] &= (uint8_t)~(SJA1000_SR_TCS | SJA1000_SR_TS);
+        }
+        mock->regs[SJA1000_REG_MOD] = (uint8_t)(val & 0x1Fu);
+        return;
+    }
+
     if (reg_offset == SJA1000_REG_CMR) {
+        if ((mock->regs[SJA1000_REG_MOD] & SJA1000_MOD_RM) != 0) {
+            return;
+        }
         if (val & SJA1000_CMR_TR) {
             mock->tr_count++;
             /* Buffer locked upon transmission request */
