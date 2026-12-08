@@ -64,6 +64,32 @@ static can_frame_t *pop_next_frame(can_tx_core_t *core, uint64_t *out_seq)
     }
 }
 
+static void dispatch_next_frame(can_tx_core_t *core)
+{
+    uint64_t next_seq = 0;
+    can_frame_t *next = pop_next_frame(core, &next_seq);
+    if (next != NULL) {
+        core->hw_frame_seq = next_seq;
+        hw_load_and_transmit(core, next);
+    } else {
+        core->hw_frame_seq = 0;
+        core->state = CAN_TX_STATE_IDLE;
+    }
+}
+
+static void requeue_aborted_frame(can_tx_core_t *core)
+{
+    if (core->hw_frame == NULL) {
+        return;
+    }
+    if (core->policy == CAN_TX_POLICY_FIFO) {
+        (void)can_fifo_push(&core->fifo_queue, core->hw_frame);
+    } else {
+        (void)can_prio_push_with_seq(&core->prio_queue, core->hw_frame, core->hw_frame_seq);
+    }
+    core->hw_frame = NULL;
+}
+
 can_status_t can_tx_core_init(can_tx_core_t       *core,
                               const sja1000_hal_t *hal,
                               can_tx_policy_t      policy,
@@ -84,8 +110,17 @@ can_status_t can_tx_core_init(can_tx_core_t       *core,
         return CAN_STATUS_ERR_INVALID;
     }
 
-    /* Calculate pool capacity that fits within pool_mem */
-    size_t slot_cap = pool_size / sizeof(frame_slot_t);
+    /* Account for 8-byte alignment padding required by frame_pool_init() */
+    uintptr_t raw_addr = (uintptr_t)pool_mem;
+    uintptr_t align_mask = (uintptr_t)(sizeof(uint64_t) - 1u);
+    uintptr_t aligned_addr = (raw_addr + align_mask) & ~align_mask;
+    size_t padding = (size_t)(aligned_addr - raw_addr);
+    if (pool_size <= padding) {
+        return CAN_STATUS_ERR_INVALID;
+    }
+
+    /* Calculate pool capacity that fits within aligned pool_mem */
+    size_t slot_cap = (pool_size - padding) / sizeof(frame_slot_t);
     if (slot_cap > CAN_TX_CORE_MAX_FRAMES) {
         slot_cap = CAN_TX_CORE_MAX_FRAMES;
     }
@@ -126,6 +161,7 @@ can_status_t can_tx_core_init(can_tx_core_t       *core,
     core->stats.aborts_too_late = 0;
     core->stats.arbitration_losses = 0;
     core->stats.pool_exhaustion_count = 0;
+    core->stats.watchdog_resets = 0;
     core->stats.max_queue_latency_us = 0;
 
     return CAN_STATUS_OK;
@@ -152,7 +188,9 @@ can_status_t can_tx_enqueue(can_tx_core_t *core, const can_frame_t *frame)
     if (core->state == CAN_TX_STATE_IDLE) {
         uint8_t sr = core->hal.read_reg(core->hal.user_ctx, SJA1000_REG_SR);
         if ((sr & SJA1000_SR_TBS) != 0) {
-            core->hw_frame_seq = 0;
+            core->hw_frame_seq = (core->policy == CAN_TX_POLICY_FIFO)
+                                     ? 0u
+                                     : core->prio_queue.next_seq++;
             hw_load_and_transmit(core, slot);
             return CAN_STATUS_OK;
         }
@@ -230,14 +268,7 @@ void can_tx_irq_handler(can_tx_core_t *core)
         }
 
         /* Load next pending frame */
-        uint64_t next_seq = 0;
-        can_frame_t *next = pop_next_frame(core, &next_seq);
-        if (next != NULL) {
-            core->hw_frame_seq = next_seq;
-            hw_load_and_transmit(core, next);
-        } else {
-            core->state = CAN_TX_STATE_IDLE;
-        }
+        dispatch_next_frame(core);
 
     } else if (core->state == CAN_TX_STATE_ABORT_PENDING) {
         if (sr & SJA1000_SR_TCS) {
@@ -260,35 +291,72 @@ void can_tx_irq_handler(can_tx_core_t *core)
             }
 
             /* Preserve aborted frame at proper priority position in queue */
-            if (core->hw_frame != NULL) {
-                if (core->policy == CAN_TX_POLICY_FIFO) {
-                    can_fifo_push(&core->fifo_queue, core->hw_frame);
-                } else {
-                    can_prio_push_with_seq(&core->prio_queue, core->hw_frame, core->hw_frame_seq);
-                }
-                core->hw_frame = NULL;
-            }
+            requeue_aborted_frame(core);
         }
 
         /* Preemptively load highest-priority frame into newly released buffer */
-        uint64_t next_seq = 0;
-        can_frame_t *next = pop_next_frame(core, &next_seq);
-        if (next != NULL) {
-            core->hw_frame_seq = next_seq;
-            hw_load_and_transmit(core, next);
-        } else {
-            core->state = CAN_TX_STATE_IDLE;
-        }
+        dispatch_next_frame(core);
 
     } else if (core->state == CAN_TX_STATE_IDLE) {
         /* Buffer is released and idle; check if queued frames need dispatch */
-        uint64_t next_seq = 0;
-        can_frame_t *next = pop_next_frame(core, &next_seq);
-        if (next != NULL) {
-            core->hw_frame_seq = next_seq;
-            hw_load_and_transmit(core, next);
-        }
+        dispatch_next_frame(core);
     }
+}
+
+can_status_t can_tx_watchdog_check(can_tx_core_t *core, uint64_t elapsed_us)
+{
+    if (core == NULL) {
+        return CAN_STATUS_ERR_INVALID;
+    }
+
+    /* Watchdog only applies while an abort is pending */
+    if (core->state != CAN_TX_STATE_ABORT_PENDING) {
+        return CAN_STATUS_OK;
+    }
+
+    /* 10 ms virtual-time threshold (decided) */
+    if (elapsed_us < 10000u) {
+        return CAN_STATUS_OK;
+    }
+
+    /*
+     * If hardware already released the TX buffer (e.g., frame finished or
+     * aborted just before the watchdog ran), resolve via the IRQ state machine
+     * to distinguish Late Abort (SR.TCS=1) from Clean Abort (SR.TCS=0) and
+     * prevent resetting the controller or re-transmitting a completed frame.
+     */
+    uint8_t sr = core->hal.read_reg(core->hal.user_ctx, SJA1000_REG_SR);
+    if ((sr & SJA1000_SR_TBS) != 0) {
+        can_tx_irq_handler(core);
+        return CAN_STATUS_OK;
+    }
+
+    /* SJA1000 soft reset (MOD.RM = 1 -> 0) to release hung TX buffer */
+    uint8_t mod = core->hal.read_reg(core->hal.user_ctx, SJA1000_REG_MOD);
+    core->hal.write_reg(core->hal.user_ctx, SJA1000_REG_MOD, (uint8_t)(mod | SJA1000_MOD_RM));
+    core->hal.write_reg(core->hal.user_ctx, SJA1000_REG_MOD, (uint8_t)(mod & (uint8_t)~SJA1000_MOD_RM));
+    (void)core->hal.read_reg(core->hal.user_ctx, SJA1000_REG_IR);
+
+    /* Soft recovery: emit abort event and preserve aborted frame in queue */
+    core->stats.watchdog_resets++;
+
+    if (core->hw_frame != NULL) {
+        if (core->callback != NULL) {
+            core->callback(core->hw_frame, CAN_TX_EVENT_ABORTED, core->callback_user_data);
+        }
+        requeue_aborted_frame(core);
+    }
+
+    if ((core->hal.read_reg(core->hal.user_ctx, SJA1000_REG_SR) & SJA1000_SR_TBS) == 0) {
+        core->hw_frame_seq = 0;
+        core->state = CAN_TX_STATE_IDLE;
+        return CAN_STATUS_ERR_HW;
+    }
+
+    /* Load next pending frame or go idle */
+    dispatch_next_frame(core);
+
+    return CAN_STATUS_OK;
 }
 
 void can_tx_register_callback(can_tx_core_t    *core,

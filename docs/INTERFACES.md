@@ -66,7 +66,7 @@ Per the Philips/NXP SJA1000 datasheet, register addresses and bitfields in **Pel
 | `0x07` | `BTR1`| Bus Timing 1 | `[3:0]` TSEG1, `[6:4]` TSEG2, `[7]` SAM (Sampling) |
 | `0x08` | `OCR` | Output Control | Pin configuration for TX0/TX1 |
 | `0x0B` | `ALC` | Arbitration Lost Capture | `[4:0]` Bit position where arbitration was lost |
-| `0x0C` | `ECC` | Error Code Capture | `[4:0]` Segment code, `[5]` Direction (0=TX, 1=RX), `[7:6]` Error type |
+| `0x0C` | `ECC` | Error Code Capture | `[4:0]` Segment code, `[5]` Direction (1=TX, 0=RX), `[7:6]` Error type |
 | `0x0E` | `RXERR`| RX Error Counter | `[7:0]` RX error count |
 | `0x0F` | `TXERR`| TX Error Counter | `[7:0]` TX error count |
 | `0x10`-`0x1C` | `TXB` | Transmit Buffer Window | 13-byte transmit buffer layout (Frame Info, ID, Data) |
@@ -164,6 +164,7 @@ typedef struct can_tx_stats {
     uint32_t aborts_too_late;        /**< SR.TBS=1 and SR.TCS=1 */
     uint32_t arbitration_losses;
     uint32_t pool_exhaustion_count;
+    uint32_t watchdog_resets;      /**< CMR.AT hangs recovered via soft reset */
     uint64_t max_queue_latency_us;
 } can_tx_stats_t;
 
@@ -257,19 +258,11 @@ Every simulated bus transaction is logged for comparative analysis:
 
 ---
 
-## 6. Open Items & Undecided Details `[OPEN]`
+## 6. Decided Items (resolved 2026-12-05, senior expert review)
 
-The following architectural and hardware questions remain open and will be decided during development by agreement of both members:
+The following items were previously `[OPEN]` and are now decided. Rationale recorded for auditability.
 
-1. `[OPEN - Priority Tie-Breaking Policy]`:
-   - If two frames have the exact same CAN identifier in the Priority Queue, should they be ordered strictly by FIFO arrival timestamp?
-   - *Working Hypothesis*: Yes, identical IDs preserve FIFO arrival order.
-2. `[OPEN - Default Static Pool Depth]`:
-   - How many `can_frame_t` slots should the static pool allocate?
-   - *Options*: 32 frames (low memory footprint, ~1 KB) vs 64 frames (high burst tolerance).
-3. `[OPEN - Hardware Watchdog / Abort Hang Recovery]`:
-   - If `CMR.AT` is written and hardware never sets `TBS=1` (e.g. bus completely stalled with recessive state or continuous errors), should the driver perform a soft reset (`MOD.RM = 1`) after a watchdog tick?
-   - *Status*: OPEN. To be benchmarked under simulated bus-off faults.
-4. `[OPEN - QEMU Bus Backend]`:
-   - Use Linux `SocketCAN` / `vcan0` backend vs. an internal self-contained QEMU CAN bus hub.
-   - *Status*: OPEN. Self-contained virtual bus preferred for cross-platform Windows/Linux execution without requiring kernel socketcan modules.
+1. `[DECIDED - Priority Tie-Breaking Policy]`: Identical CAN IDs preserve FIFO arrival order (stable sort by enqueue sequence). Rationale: deterministic, matches ISO 11898 priority semantics where ID is the sole priority key; FIFO is the natural secondary key.
+2. `[DECIDED - Default Static Pool Depth]`: 64 `can_frame_t` slots (~2 KB). Rationale: high burst tolerance for the paired 7-frame workload plus background contention; still statically bounded and cache-friendly on QNX.
+3. `[DECIDED - Hardware Watchdog / Abort Hang Recovery]`: If `TBS` does not assert within 10 ms of virtual time after `CMR.AT`, perform soft reset (`MOD.RM = 1`) and re-initialise the TX buffer, incrementing a `watchdog_resets` counter in telemetry. Rationale: prevents permanent stall under bus-off; 10 ms is >> worst-case arbitration at 500 kbps.
+4. `[DECIDED - QEMU Bus Backend]`: Self-contained virtual CAN bus hub inside QEMU (no SocketCAN/vcan). Rationale: cross-platform Windows/Linux execution without kernel modules; matches the existing patched `can-bus` object.
