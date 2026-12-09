@@ -16,6 +16,8 @@ typedef struct mock_sja1000 {
     /* Telemetry / inspection counters */
     uint32_t      tr_count;      /**< Count of CMR.TR commands issued */
     uint32_t      at_count;      /**< Count of CMR.AT commands issued */
+    uint32_t      reset_count;   /**< Count of MOD.RM 0->1 soft resets */
+    bool          stuck_tbs;     /**< Fault flag: keep SR.TBS=0 across MOD.RM reset */
     can_frame_t   last_tx_frame; /**< Last frame loaded into TXB registers */
 } mock_sja1000_t;
 

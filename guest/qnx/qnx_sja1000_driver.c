@@ -45,6 +45,7 @@
 
 #define QNX_CAN_MSGQ_SIZE               64u
 #define QNX_CAN_WAITQ_SIZE              16u
+#define ABORT_WATCHDOG_TIMEOUT_US       10000ULL
 
 typedef struct qnx_sja_ctx {
     pci_devhdl_t    pci_hdl;
@@ -57,8 +58,14 @@ typedef struct qnx_sja_ctx {
     uint64_t        sja_size;
 
     can_tx_core_t   core;
-    uint8_t         pool_mem[CAN_TX_CORE_MAX_FRAMES * sizeof(can_frame_t)];
+    uint8_t         pool_mem[(CAN_TX_CORE_MAX_FRAMES * sizeof(frame_slot_t)) + sizeof(uint64_t)];
     pthread_mutex_t lock;
+    pthread_cond_t  wd_cond;
+    pthread_t       wd_thread;
+    bool            wd_running;
+    bool            abort_armed;
+    uint64_t        abort_start_us;
+    struct timespec abort_deadline;
 
     CANDEV          tx_dev;
     CANDEV          rx_dev;
@@ -70,13 +77,86 @@ typedef struct qnx_sja_ctx {
 
 static qnx_sja_ctx_t *g_ctx = NULL;
 
+static uint64_t timespec_to_us(const struct timespec *ts)
+{
+    return ((uint64_t)ts->tv_sec * 1000000ULL) + ((uint64_t)ts->tv_nsec / 1000ULL);
+}
+
+static struct timespec timespec_add_us(struct timespec ts, uint64_t add_us)
+{
+    uint64_t total_nsec = (uint64_t)ts.tv_nsec + (add_us * 1000ULL);
+    ts.tv_sec += (time_t)(total_nsec / 1000000000ULL);
+    ts.tv_nsec = (long)(total_nsec % 1000000000ULL);
+    return ts;
+}
+
 static uint64_t get_monotonic_us(void)
 {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0u;
     }
-    return ((uint64_t)ts.tv_sec * 1000000ULL) + ((uint64_t)ts.tv_nsec / 1000ULL);
+    return timespec_to_us(&ts);
+}
+
+static uint64_t compute_abort_elapsed_us(const qnx_sja_ctx_t *ctx)
+{
+    uint64_t now_us = get_monotonic_us();
+    return (now_us >= ctx->abort_start_us) ? (now_us - ctx->abort_start_us) : 0u;
+}
+
+/* Caller must hold ctx->lock */
+static void update_abort_tracking(qnx_sja_ctx_t *ctx)
+{
+    if (ctx->core.state == CAN_TX_STATE_ABORT_PENDING) {
+        if (!ctx->abort_armed) {
+            struct timespec now_ts;
+            if (clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0) {
+                ctx->abort_start_us = timespec_to_us(&now_ts);
+                ctx->abort_deadline = timespec_add_us(now_ts, ABORT_WATCHDOG_TIMEOUT_US);
+                ctx->abort_armed = true;
+                pthread_cond_signal(&ctx->wd_cond);
+            }
+        }
+    } else if (ctx->abort_armed) {
+        ctx->abort_armed = false;
+        pthread_cond_signal(&ctx->wd_cond);
+    }
+}
+
+static void *watchdog_thread_fn(void *arg)
+{
+    qnx_sja_ctx_t *ctx = (qnx_sja_ctx_t *)arg;
+
+    if (ThreadCtl(_NTO_TCTL_IO_PRIV, NULL) == -1) {
+        (void)ThreadCtl(_NTO_TCTL_IO, NULL);
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    while (ctx->wd_running) {
+        while (ctx->wd_running && !ctx->abort_armed) {
+            pthread_cond_wait(&ctx->wd_cond, &ctx->lock);
+        }
+        if (!ctx->wd_running) {
+            break;
+        }
+        struct timespec deadline = ctx->abort_deadline;
+        int wrc = pthread_cond_timedwait(&ctx->wd_cond, &ctx->lock, &deadline);
+        if (wrc != 0 && wrc != ETIMEDOUT) {
+            break;
+        }
+
+        if (ctx->wd_running && ctx->abort_armed &&
+            ctx->core.state == CAN_TX_STATE_ABORT_PENDING) {
+            uint64_t elapsed_us = compute_abort_elapsed_us(ctx);
+            if (elapsed_us >= ABORT_WATCHDOG_TIMEOUT_US) {
+                can_tx_watchdog_check(&ctx->core, elapsed_us);
+                update_abort_tracking(ctx);
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return NULL;
 }
 
 static uint8_t qnx_hal_read_reg(void *user_ctx, uint8_t reg_offset)
@@ -153,6 +233,7 @@ static void drain_tx_queue_and_enqueue(qnx_sja_ctx_t *ctx, CANDEV *cdev)
 
         pthread_mutex_lock(&ctx->lock);
         can_status_t st = can_tx_enqueue(&ctx->core, &frame);
+        update_abort_tracking(ctx);
         pthread_mutex_unlock(&ctx->lock);
 
         if (st != CAN_STATUS_OK && ctx->verbosity > 0) {
@@ -189,6 +270,7 @@ static void qnx_can_transmit_raw(CANDEV *cdev, CAN_MSG msg)
 
     pthread_mutex_lock(&g_ctx->lock);
     can_tx_enqueue(&g_ctx->core, &frame);
+    update_abort_tracking(g_ctx);
     pthread_mutex_unlock(&g_ctx->lock);
 }
 
@@ -220,6 +302,13 @@ static int qnx_can_devctl(CANDEV *cdev, io_devctl_t *msg)
             .write_reg = qnx_hal_write_reg,
         };
         pthread_mutex_lock(&g_ctx->lock);
+        if (g_ctx->core.state != CAN_TX_STATE_IDLE ||
+            !frame_pool_is_empty(&g_ctx->core.pool) ||
+            (qnx_hal_read_reg(g_ctx, SJA1000_REG_SR) & SJA1000_SR_TBS) == 0u) {
+            pthread_mutex_unlock(&g_ctx->lock);
+            errno = EBUSY;
+            return -1;
+        }
         can_status_t ist = can_tx_core_init(&g_ctx->core, &hal, next_policy,
                                             g_ctx->pool_mem, sizeof(g_ctx->pool_mem));
         if (ist == CAN_STATUS_OK) {
@@ -228,6 +317,7 @@ static int qnx_can_devctl(CANDEV *cdev, io_devctl_t *msg)
             g_ctx->tx_abort_count = 0u;
             g_ctx->tx_error_count = 0u;
         }
+        update_abort_tracking(g_ctx);
         pthread_mutex_unlock(&g_ctx->lock);
         if (ist != CAN_STATUS_OK) {
             errno = EIO;
@@ -252,7 +342,6 @@ static int qnx_can_devctl(CANDEV *cdev, io_devctl_t *msg)
         if (g_ctx->verbosity > 0) {
             printf("{\"ev\":\"driver_stats\",\"policy\":%d,\"enqueued\":%u,\"tx\":%u,"
                    "\"abort_req\":%u,\"abort_ok\":%u,\"abort_late\":%u,\"arb_lost\":%u,\"wd_reset\":%u}\n",
-",
                    (int)g_ctx->core.policy, cstats.frames_enqueued, cstats.frames_transmitted,
                    cstats.abort_requests_issued, cstats.aborts_successful,
                    cstats.aborts_too_late, cstats.arbitration_losses, cstats.watchdog_resets);
@@ -281,8 +370,11 @@ static CANDEV *qnx_can_event_handler(void *const hdl, const int code)
     pthread_mutex_lock(&ctx->lock);
     can_tx_irq_handler(&ctx->core);
 
-    /* Watchdog: recover a stalled CMR.AT abort (decided 10 ms virtual time) */
-    can_tx_watchdog_check(&ctx->core, 10000u);
+    /* Watchdog: check actual elapsed monotonic time since CMR.AT */
+    if (ctx->core.state == CAN_TX_STATE_ABORT_PENDING && ctx->abort_armed) {
+        can_tx_watchdog_check(&ctx->core, compute_abort_elapsed_us(ctx));
+    }
+    update_abort_tracking(ctx);
 
     /* Drain any RX buffer frame so RBS does not stall the controller */
     while ((qnx_hal_read_reg(ctx, SJA1000_REG_SR) & SJA1000_SR_RBS) != 0u) {
@@ -425,10 +517,46 @@ int main(int argc, char *argv[])
     g_ctx = &ctx;
 
     pthread_mutexattr_t mattr;
-    pthread_mutexattr_init(&mattr);
-    pthread_mutexattr_setprotocol(&mattr, PTHREAD_PRIO_INHERIT);
-    pthread_mutex_init(&ctx.lock, &mattr);
+    int mrc = pthread_mutexattr_init(&mattr);
+    if (mrc != 0) {
+        fprintf(stderr, "dev-can-sja1000: pthread_mutexattr_init failed: %s\n", strerror(mrc));
+        return EXIT_FAILURE;
+    }
+    mrc = pthread_mutexattr_setprotocol(&mattr, PTHREAD_PRIO_INHERIT);
+    if (mrc != 0) {
+        fprintf(stderr, "dev-can-sja1000: pthread_mutexattr_setprotocol failed: %s\n", strerror(mrc));
+        pthread_mutexattr_destroy(&mattr);
+        return EXIT_FAILURE;
+    }
+    mrc = pthread_mutex_init(&ctx.lock, &mattr);
     pthread_mutexattr_destroy(&mattr);
+    if (mrc != 0) {
+        fprintf(stderr, "dev-can-sja1000: pthread_mutex_init failed: %s\n", strerror(mrc));
+        return EXIT_FAILURE;
+    }
+
+    pthread_condattr_t cattr;
+    int crc = pthread_condattr_init(&cattr);
+    if (crc != 0) {
+        fprintf(stderr, "dev-can-sja1000: pthread_condattr_init failed: %s\n", strerror(crc));
+        pthread_mutex_destroy(&ctx.lock);
+        return EXIT_FAILURE;
+    }
+    crc = pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    if (crc != 0) {
+        fprintf(stderr, "dev-can-sja1000: pthread_condattr_setclock(CLOCK_MONOTONIC) failed: %s\n",
+                strerror(crc));
+        pthread_condattr_destroy(&cattr);
+        pthread_mutex_destroy(&ctx.lock);
+        return EXIT_FAILURE;
+    }
+    crc = pthread_cond_init(&ctx.wd_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
+    if (crc != 0) {
+        fprintf(stderr, "dev-can-sja1000: pthread_cond_init failed: %s\n", strerror(crc));
+        pthread_mutex_destroy(&ctx.lock);
+        return EXIT_FAILURE;
+    }
 
     if (init_pci_kvaser(&ctx) != 0) {
         return EXIT_FAILURE;
@@ -508,11 +636,30 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    ctx.wd_running = true;
+    int trc = pthread_create(&ctx.wd_thread, NULL, watchdog_thread_fn, &ctx);
+    if (trc != 0) {
+        fprintf(stderr, "dev-can-sja1000: failed to start watchdog thread: %s\n", strerror(trc));
+        ctx.wd_running = false;
+        pthread_cond_destroy(&ctx.wd_cond);
+        pthread_mutex_destroy(&ctx.lock);
+        can_resmgr_fini();
+        return EXIT_FAILURE;
+    }
+
     printf("dev-can-sja1000: started unit=%d policy=%d irq=%d sja_base=0x%" PRIxPTR "\n",
            can_unit, (int)policy, (int)ctx.irq, ctx.sja_base);
     fflush(stdout);
 
     can_resmgr_start();
+
+    pthread_mutex_lock(&ctx.lock);
+    ctx.wd_running = false;
+    pthread_cond_signal(&ctx.wd_cond);
+    pthread_mutex_unlock(&ctx.lock);
+    pthread_join(ctx.wd_thread, NULL);
+    pthread_cond_destroy(&ctx.wd_cond);
+
     can_resmgr_fini();
     return EXIT_SUCCESS;
 }
