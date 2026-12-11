@@ -39,6 +39,7 @@ __pycache__/
 # Compiled test binaries
 tests/sim/test_sja1000_sim
 tests/sim/test_sim_driver_integration
+tests/sim/sim_demo
 tests/driver/test_frame_pool
 tests/driver/test_queue
 tests/driver/test_tx_core

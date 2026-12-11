@@ -1,5 +1,5 @@
 diff --git a/hw/net/can/can_sja1000.c b/hw/net/can/can_sja1000.c
-index 6694d7b..adba8c6 100644
+index 6694d7b..e659706 100644
 --- a/hw/net/can/can_sja1000.c
 +++ b/hw/net/can/can_sja1000.c
 @@ -51,6 +51,7 @@
@@ -19,7 +19,17 @@ index 6694d7b..adba8c6 100644
      s->mode        = 0x01;
      s->status_pel  = 0x3c;
      s->interrupt_pel = 0x00;
-@@ -480,25 +483,25 @@ void can_sja_mem_write(CanSJA1000State *s, hwaddr addr, uint64_t val,
+@@ -434,6 +437,9 @@ void can_sja_mem_write(CanSJA1000State *s, hwaddr addr, uint64_t val,
+         return;
+     }
+ 
++    /* Observation only: expose the driver's PeliCAN register writes. */
++    can_bus_trace_reg(s->bus_client.bus, (uint8_t)addr, val);
++
+     if (s->clock & 0x80) { /* PeliCAN Mode */
+         switch (addr) {
+         case SJA_MOD: /* Mode register */
+@@ -480,25 +486,25 @@ void can_sja_mem_write(CanSJA1000State *s, hwaddr addr, uint64_t val,
                      can_display_msg("[cansja]: Tx request " , &frame);
                  }
  
@@ -29,6 +39,8 @@ index 6694d7b..adba8c6 100644
 -                 * write to the backends.
 -                 */
 -                s->status_pel &= ~(3 << 2);
+-
+-                can_bus_client_send(&s->bus_client, &frame, 1);
 +                if (can_bus_is_timed(s->bus_client.bus)) {
 +                    s->status_pel &= ~(3 << 2); /* TBS=0, TCS=0 */
 +                    s->status_pel |= (1 << 5);  /* TS=1 */
@@ -36,15 +48,13 @@ index 6694d7b..adba8c6 100644
 +                } else {
 +                    s->status_pel &= ~(3 << 2);
  
--                can_bus_client_send(&s->bus_client, &frame, 1);
-+                    can_bus_client_send(&s->bus_client, &frame, 1);
- 
 -                /*
 -                 * Set transmission complete status
 -                 * and Transmit Buffer Status.
 -                 */
 -                s->status_pel |= (3 << 2);
--
++                    can_bus_client_send(&s->bus_client, &frame, 1);
+ 
 -                /* Clear transmit status. */
 -                s->status_pel &= ~(1 << 5);
 -                s->interrupt_pel |= 0x02;
@@ -62,7 +72,7 @@ index 6694d7b..adba8c6 100644
              }
              if (0x04 & val) { /* Release Receive Buffer */
                  if (s->rxmsg_cnt <= 0) {
-@@ -695,7 +698,13 @@ uint64_t can_sja_mem_read(CanSJA1000State *s, hwaddr addr, unsigned size)
+@@ -695,7 +701,13 @@ uint64_t can_sja_mem_read(CanSJA1000State *s, hwaddr addr, unsigned size)
                   * not supported for now.
                   */
          case 9: /* Test. */
@@ -77,7 +87,7 @@ index 6694d7b..adba8c6 100644
              temp = 0x00;
              break;
  
-@@ -888,9 +897,33 @@ ssize_t can_sja_receive(CanBusClientState *client, const qemu_can_frame *frames,
+@@ -888,9 +900,33 @@ ssize_t can_sja_receive(CanBusClientState *client, const qemu_can_frame *frames,
      return 1;
  }
  
@@ -124,7 +134,7 @@ index 7ca9cd6..31114c4 100644
      uint8_t         rxbuf_start;   /* 30 .. RX buffer start address, DS-p49 */
      uint8_t         clock;         /* 31 .. Clock Divider register, DS-p55 */
 diff --git a/include/net/can_emu.h b/include/net/can_emu.h
-index 6f9b206..2bcaef7 100644
+index 6f9b206..a98166b 100644
 --- a/include/net/can_emu.h
 +++ b/include/net/can_emu.h
 @@ -87,10 +87,17 @@ typedef struct qemu_can_filter {
@@ -158,11 +168,14 @@ index 6f9b206..2bcaef7 100644
  };
  
  #define TYPE_CAN_BUS "can-bus"
-@@ -118,6 +131,12 @@ ssize_t can_bus_client_send(CanBusClientState *,
+@@ -118,6 +131,15 @@ ssize_t can_bus_client_send(CanBusClientState *,
                              const struct qemu_can_frame *frames,
                              size_t frames_cnt);
  
 +bool can_bus_is_timed(CanBusState *bus);
++/* Observation only: log one guest register write to the bus trace. */
++void can_bus_trace_reg(CanBusState *bus, uint8_t addr, uint64_t val);
++
 +int can_bus_submit_timed(CanBusClientState *client,
 +                         const struct qemu_can_frame *frame);
 +void can_bus_request_abort(CanBusClientState *client);
@@ -172,7 +185,7 @@ index 6f9b206..2bcaef7 100644
                                 const struct qemu_can_filter *filters,
                                 size_t filters_cnt);
 diff --git a/net/can/can_core.c b/net/can/can_core.c
-index 0115d78..7540961 100644
+index 0115d78..4a67a45 100644
 --- a/net/can/can_core.c
 +++ b/net/can/can_core.c
 @@ -1,11 +1,9 @@
@@ -237,7 +250,131 @@ index 0115d78..7540961 100644
  uint8_t can_len2dlc(uint8_t len)
  {
      if (unlikely(len > 64)) {
-@@ -73,18 +68,408 @@ struct CanBusState {
+@@ -69,22 +64,625 @@ uint8_t can_len2dlc(uint8_t len)
+     return len2dlc[len];
+ }
+ 
++/*
++ * ISO 11898-1 classic CAN wire helpers.
++ *
++ * CRC-15/CAN: polynomial 0x4599, initial value 0, no reflection, no final XOR.
++ * The catalogue check value for the ASCII string "123456789" is 0x059E.
++ * These functions are observation-only; they do not alter bus behaviour.
++ */
++#define CAN_WIRE_MAX_BITS 192u
++#define CAN_WIRE_CRC15_POLY 0x4599u
++
++static uint16_t can_wire_append(uint8_t *bits, uint16_t count,
++                                uint32_t value, uint8_t nbits)
++{
++    uint8_t i;
++
++    for (i = 0; i < nbits; i++) {
++        if (count < CAN_WIRE_MAX_BITS) {
++            bits[count] = (uint8_t)((value >> (nbits - 1u - i)) & 1u);
++        }
++        count++;
++    }
++    return count;
++}
++
++static uint16_t can_frame_field_bits(const qemu_can_frame *frame,
++                                     uint8_t *bits)
++{
++    uint16_t count = 0u;
++    uint32_t id = frame->can_id;
++    uint8_t dlc = frame->can_dlc > 8u ? 8u : frame->can_dlc;
++    bool eff = (id & QEMU_CAN_EFF_FLAG) != 0;
++    bool rtr = (id & QEMU_CAN_RTR_FLAG) != 0;
++    uint8_t i;
++
++    count = can_wire_append(bits, count, 0u, 1u); /* SOF */
++    if (!eff) {
++        count = can_wire_append(bits, count, id & QEMU_CAN_SFF_MASK, 11u);
++        count = can_wire_append(bits, count, rtr ? 1u : 0u, 1u);
++        count = can_wire_append(bits, count, 0u, 1u); /* IDE */
++        count = can_wire_append(bits, count, 0u, 1u); /* r0 */
++    } else {
++        uint32_t eid = id & QEMU_CAN_EFF_MASK;
++        count = can_wire_append(bits, count, (eid >> 18) & 0x7FFu, 11u);
++        count = can_wire_append(bits, count, 1u, 1u); /* SRR */
++        count = can_wire_append(bits, count, 1u, 1u); /* IDE */
++        count = can_wire_append(bits, count, eid & 0x3FFFFu, 18u);
++        count = can_wire_append(bits, count, rtr ? 1u : 0u, 1u);
++        count = can_wire_append(bits, count, 0u, 1u); /* r1 */
++        count = can_wire_append(bits, count, 0u, 1u); /* r0 */
++    }
++    count = can_wire_append(bits, count, dlc, 4u);
++    if (!rtr) {
++        for (i = 0; i < dlc; i++) {
++            count = can_wire_append(bits, count, frame->data[i], 8u);
++        }
++    }
++    return count;
++}
++
++static uint16_t can_wire_crc15(const uint8_t *bits, uint16_t nbits)
++{
++    uint16_t crc = 0u;
++    uint16_t i;
++
++    for (i = 0u; i < nbits; i++) {
++        uint16_t feedback = (uint16_t)(((crc >> 14) & 1u) ^ (bits[i] & 1u));
++
++        crc = (uint16_t)((crc << 1) & 0x7FFFu);
++        if (feedback != 0u) {
++            crc = (uint16_t)(crc ^ (uint16_t)CAN_WIRE_CRC15_POLY);
++        }
++    }
++    return (uint16_t)(crc & 0x7FFFu);
++}
++
++static uint16_t can_frame_wire_bits(const qemu_can_frame *frame,
++                                    uint16_t *crc15_out)
++{
++    uint8_t stream[CAN_WIRE_MAX_BITS];
++    uint16_t nbits;
++    uint16_t crc;
++    uint16_t total = 0u;
++    uint16_t i;
++    uint8_t last = 0u;
++    uint8_t run = 0u;
++    bool have_last = false;
++
++    nbits = can_frame_field_bits(frame, stream);
++    if ((uint16_t)(nbits + 15u) > CAN_WIRE_MAX_BITS) {
++        return 0u;
++    }
++    crc = can_wire_crc15(stream, nbits);
++    if (crc15_out) {
++        *crc15_out = crc;
++    }
++    for (i = 0u; i < 15u; i++) {
++        stream[nbits + i] = (uint8_t)((crc >> (14u - i)) & 1u);
++    }
++    nbits = (uint16_t)(nbits + 15u);
++
++    for (i = 0u; i < nbits; i++) {
++        uint8_t b = stream[i];
++
++        total++;
++        if (!have_last || b != last) {
++            last = b;
++            run = 1u;
++            have_last = true;
++        } else {
++            run++;
++        }
++        if (run == 5u) {
++            total++;
++            last = (uint8_t)(b ? 0u : 1u);
++            run = 1u;
++        }
++    }
++    return (uint16_t)(total + 10u); /* CRC delim, ACK, ACK delim, EOF(7) */
++}
++
+ struct CanBusState {
      Object object;
  
      QTAILQ_HEAD(, CanBusClientState) clients;
@@ -254,6 +391,7 @@ index 0115d78..7540961 100644
 +    bool in_arbitration;
 +    int64_t arb_end_ns;
 +    int64_t tx_end_ns;
++    int64_t frame_start_ns;   /* exact SOF time of the active frame */
 +    CanBusClientState *active_client;
 +    qemu_can_frame active_frame;
 +    uint64_t next_seq;
@@ -287,10 +425,7 @@ index 0115d78..7540961 100644
 +{
 +    uint32_t rate = bus->bitrate ? bus->bitrate : 500000u;
 +    int64_t bit_ns = (int64_t)((1000000000ULL + rate - 1ULL) / rate);
-+    uint8_t dlen = can_dlc2len(frame->can_dlc);
 +    bool eff = (frame->can_id & QEMU_CAN_EFF_FLAG) != 0;
-+    bool rtr = (frame->can_id & QEMU_CAN_RTR_FLAG) != 0;
-+    uint32_t data_bytes = rtr ? 0u : (dlen > 8u ? 8u : dlen);
 +    uint32_t bits;
 +    uint32_t arb_bits;
 +
@@ -298,16 +433,39 @@ index 0115d78..7540961 100644
 +        bit_ns = 1;
 +    }
 +
-+    if (eff) {
-+        bits = 67u + 8u * data_bytes + (54u + 8u * data_bytes) / 4u;
-+        arb_bits = 33u;
-+    } else {
-+        bits = 47u + 8u * data_bytes + (34u + 8u * data_bytes) / 4u;
-+        arb_bits = 13u;
-+    }
++    /*
++     * Use the exact stuffed length from SOF through EOF. The legacy estimate
++     * (34 + 8D) / 4 could overstate short frames by several bit times, which
++     * would make the measured bit rate and the CRC window disagree.
++     */
++    bits = can_frame_wire_bits(frame, NULL);
++    arb_bits = eff ? 32u : 13u;
 +
 +    *arb_ns = (int64_t)arb_bits * bit_ns;
 +    *total_ns = (int64_t)bits * bit_ns;
++}
++
++static bool can_bus_trace_open(CanBusState *bus)
++{
++    if (!bus->trace_file || !bus->trace_file[0]) {
++        return false;
++    }
++    if (!bus->trace_fp) {
++        bus->trace_fp = fopen(bus->trace_file, "w");
++        if (!bus->trace_fp) {
++            return false;
++        }
++        setvbuf(bus->trace_fp, NULL, _IOLBF, 0);
++        if (bus->bitrate > 0) {
++            int64_t bit_ns = (int64_t)((1000000000ULL + bus->bitrate - 1ULL) /
++                                       bus->bitrate);
++            fprintf(bus->trace_fp,
++                    "{\"ev\":\"meta\",\"bitrate_bps\":%u,"
++                    "\"bit_time_ns\":%" PRId64 "}\n",
++                    bus->bitrate, bit_ns);
++        }
++    }
++    return true;
 +}
 +
 +static void can_bus_trace(CanBusState *bus,
@@ -317,35 +475,81 @@ index 0115d78..7540961 100644
 +                          int64_t now_ns)
 +{
 +    uint32_t id;
++    int i;
 +    if (!bus->trace_file || !bus->trace_file[0]) {
 +        return;
 +    }
-+    if (!bus->trace_fp) {
-+        bus->trace_fp = fopen(bus->trace_file, "w");
-+        if (!bus->trace_fp) {
-+            return;
-+        }
-+        setvbuf(bus->trace_fp, NULL, _IOLBF, 0);
++    if (!can_bus_trace_open(bus)) {
++        return;
 +    }
 +    id = frame ? (frame->can_id & QEMU_CAN_EFF_MASK) : 0u;
 +    fprintf(bus->trace_fp,
-+            "{\"t_ns\":%" PRId64 ",\"ev\":\"%s\",\"node\":\"%s\",\"id\":%u,\"dlc\":%u}\n",
-+            now_ns, ev, node, id, frame ? frame->can_dlc : 0u);
++            "{\"t_ns\":%" PRId64 ",\"ev\":\"%s\",\"node\":\"%s\",\"id\":%u,"
++            "\"dlc\":%u,\"eff\":%u,\"rtr\":%u,\"data\":[",
++            now_ns, ev, node, id, frame ? frame->can_dlc : 0u,
++            (frame && (frame->can_id & QEMU_CAN_EFF_FLAG)) ? 1u : 0u,
++            (frame && (frame->can_id & QEMU_CAN_RTR_FLAG)) ? 1u : 0u);
++    for (i = 0; frame && i < frame->can_dlc && i < 8; i++) {
++        fprintf(bus->trace_fp, "%s%u", i ? "," : "", frame->data[i]);
++    }
++    fprintf(bus->trace_fp, "]}\n");
 +}
 +
-+static void can_bus_deliver(CanBusState *bus,
-+                            CanBusClientState *sender,
-+                            const qemu_can_frame *frame)
++/* Same line as can_bus_trace plus the measured CRC/ACK/bit-count facts. */
++static void can_bus_trace_wire(CanBusState *bus,
++                               const char *ev,
++                               const char *node,
++                               const qemu_can_frame *frame,
++                               int64_t now_ns,
++                               uint16_t crc15,
++                               uint8_t ack,
++                               uint16_t wire_bits)
++{
++    uint32_t id;
++    int i;
++
++    if (!bus->trace_file || !bus->trace_file[0] || !can_bus_trace_open(bus)) {
++        return;
++    }
++    id = frame ? (frame->can_id & QEMU_CAN_EFF_MASK) : 0u;
++    fprintf(bus->trace_fp,
++            "{\"t_ns\":%" PRId64 ",\"ev\":\"%s\",\"node\":\"%s\",\"id\":%u,"
++            "\"dlc\":%u,\"eff\":%u,\"rtr\":%u,\"data\":[",
++            now_ns, ev, node, id, frame ? frame->can_dlc : 0u,
++            (frame && (frame->can_id & QEMU_CAN_EFF_FLAG)) ? 1u : 0u,
++            (frame && (frame->can_id & QEMU_CAN_RTR_FLAG)) ? 1u : 0u);
++    for (i = 0; frame && i < frame->can_dlc && i < 8; i++) {
++        fprintf(bus->trace_fp, "%s%u", i ? "," : "", frame->data[i]);
++    }
++    fprintf(bus->trace_fp,
++            "],\"crc15\":%u,\"ack\":%u,\"wire_bits\":%u}\n",
++            (unsigned)crc15, (unsigned)ack, (unsigned)wire_bits);
++}
++
++static int can_bus_deliver(CanBusState *bus,
++                           CanBusClientState *sender,
++                           const qemu_can_frame *frame)
 +{
 +    CanBusClientState *peer;
++    int receivers = 0;
++
 +    QTAILQ_FOREACH(peer, &bus->clients, next) {
 +        if (peer == sender) {
 +            continue;
 +        }
 +        if (peer->info && peer->info->can_receive && peer->info->can_receive(peer)) {
 +            peer->info->receive(peer, frame, 1);
++            receivers++;
 +        }
 +    }
++    /*
++     * The scripted background station is a modelled peer on this bus. While it
++     * exists it listens, so it supplies the dominant ACK bit for the DUT.
++     */
++    if (bus->bg_started) {
++        receivers++;
++    }
++    return receivers;
 +}
 +
 +static CanBusClientState *can_bus_pick_best(CanBusState *bus)
@@ -400,6 +604,7 @@ index 0115d78..7540961 100644
 +    can_bus_frame_timing_ns(bus, &bus->active_frame, &arb_ns, &total_ns);
 +    bus->arb_end_ns = now_ns + arb_ns;
 +    bus->tx_end_ns = now_ns + total_ns;
++    bus->frame_start_ns = now_ns;
 +
 +    can_bus_trace(bus, "arb_start",
 +                  best == &bus->bg_client ? "bg" : (best->name ? best->name : "dut"),
@@ -443,10 +648,15 @@ index 0115d78..7540961 100644
 +        }
 +
 +        bus->in_arbitration = false;
++        /*
++         * Report the frame at its true SOF time. With icount the arbitration
++         * timer can fire after extra guest instructions, so now_ns would make
++         * the frame look shorter than it is.
++         */
 +        can_bus_trace(bus, "arb_win",
 +                      bus->active_client == &bus->bg_client ? "bg" :
 +                      (bus->active_client->name ? bus->active_client->name : "dut"),
-+                      &bus->active_frame, now_ns);
++                      &bus->active_frame, bus->frame_start_ns);
 +        timer_mod(bus->timer, bus->tx_end_ns);
 +        return;
 +    }
@@ -462,8 +672,15 @@ index 0115d78..7540961 100644
 +        bus->bus_busy = false;
 +        bus->in_arbitration = false;
 +
-+        can_bus_deliver(bus, done, &done_frame);
-+        can_bus_trace(bus, "tx_done", done_name, &done_frame, now_ns);
++        {
++            uint16_t crc15 = 0u;
++            uint16_t wire_bits = can_frame_wire_bits(&done_frame, &crc15);
++            int receivers = can_bus_deliver(bus, done, &done_frame);
++
++            can_bus_trace_wire(bus, "tx_done", done_name, &done_frame,
++                               bus->tx_end_ns, crc15,
++                               receivers > 0 ? 1u : 0u, wire_bits);
++        }
 +
 +        if (done != &bus->bg_client) {
 +            done->abort_pending = false;
@@ -482,6 +699,19 @@ index 0115d78..7540961 100644
 +
 +        can_bus_start_next_round(bus, now_ns);
 +    }
++}
++
++
++void can_bus_trace_reg(CanBusState *bus, uint8_t addr, uint64_t val)
++{
++    if (!bus || !can_bus_trace_open(bus)) {
++        return;
++    }
++    fprintf(bus->trace_fp,
++            "{\"t_ns\":%" PRId64 ",\"ev\":\"reg_write\",\"node\":\"dut\","
++            "\"id\":%u,\"detail\":\"0x%02X\",\"val\":%u}\n",
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), addr,
++            (unsigned)(val & 0xFFu), (unsigned)(val & 0xFFu));
 +}
 +
 +bool can_bus_is_timed(CanBusState *bus)
@@ -646,7 +876,7 @@ index 0115d78..7540961 100644
      QTAILQ_INSERT_TAIL(&bus->clients, client, next);
      return 0;
  }
-@@ -96,6 +481,7 @@ int can_bus_remove_client(CanBusClientState *client)
+@@ -96,6 +694,7 @@ int can_bus_remove_client(CanBusClientState *client)
          return 0;
      }
  
@@ -654,7 +884,7 @@ index 0115d78..7540961 100644
      QTAILQ_REMOVE(&bus->clients, client, next);
      client->bus = NULL;
      return 1;
-@@ -114,7 +500,6 @@ ssize_t can_bus_client_send(CanBusClientState *client,
+@@ -114,7 +713,6 @@ ssize_t can_bus_client_send(CanBusClientState *client,
      QTAILQ_FOREACH(peer, &bus->clients, next) {
          if (peer->info->can_receive(peer)) {
              if (peer == client) {
@@ -662,7 +892,7 @@ index 0115d78..7540961 100644
                  continue;
              }
              if (peer->info->receive(peer, frames, frames_cnt) > 0) {
-@@ -142,7 +527,6 @@ int can_bus_client_set_filters(CanBusClientState *client,
+@@ -142,7 +740,6 @@ int can_bus_client_set_filters(CanBusClientState *client,
      return 0;
  }
  
@@ -670,7 +900,7 @@ index 0115d78..7540961 100644
  static bool can_bus_can_be_deleted(UserCreatable *uc)
  {
      return false;
-@@ -154,6 +538,9 @@ static void can_bus_class_init(ObjectClass *klass,
+@@ -154,6 +751,9 @@ static void can_bus_class_init(ObjectClass *klass,
      UserCreatableClass *uc_klass = USER_CREATABLE_CLASS(klass);
  
      uc_klass->can_be_deleted = can_bus_can_be_deleted;
@@ -680,7 +910,7 @@ index 0115d78..7540961 100644
  }
  
  static const TypeInfo can_bus_info = {
-@@ -161,6 +548,7 @@ static const TypeInfo can_bus_info = {
+@@ -161,6 +761,7 @@ static const TypeInfo can_bus_info = {
      .name = TYPE_CAN_BUS,
      .instance_size = sizeof(CanBusState),
      .instance_init = can_bus_instance_init,

@@ -29,6 +29,8 @@ QNX/
 ├── sim/                     # Standalone C99 SJA1000 PeliCAN model & virtual CAN bus
 │   ├── sja1000.{h,c}        # Register model, TX phases, abort race, ALC/ECC, Bus-Off
 │   ├── can_bus.{h,c}        # Event-stepped virtual CAN bus (ISO 11898-1 arbitration + faults)
+│   ├── wire.{h,c}           # CRC-15/CAN (poly 0x4599) & exact ISO-stuffed frame length
+│   ├── metrics.{h,c}        # Latency, jitter, abort ratio, priority-inversion metrics
 │   └── trace.{h,c}          # Fixed-capacity (128-event) timestamped trace ring buffer
 ├── qemu-patches/            # Patch against QEMU 9.2.4 for QEMU_CLOCK_VIRTUAL timed CAN bus
 │   └── 0001-timed-can-bus-sja1000-abort.patch
@@ -44,6 +46,9 @@ QNX/
 │   └── reporter.py          # Offline CSV & standalone HTML report builder
 ├── scripts/
 │   ├── run_qemu_demo.py     # One-command live QNX 8.0 + Timed QEMU launcher & reporter
+│   ├── can_scope.py         # CAN bus analyser (sim C model or live QNX driver)
+│   ├── run_sim_view.py      # Runs the C sim scenario and renders the HTML timeline
+│   ├── check_determinism.py # Cold-boot vs record/replay determinism checker
 │   └── run_host_tests.py    # Unified Python (+ optional C) test runner
 ├── tests/
 │   ├── driver/              # Portable C driver unit tests (mock SJA1000 HAL)
@@ -81,6 +86,19 @@ Useful flags:
 # Print only the final comparison table (hide raw QNX boot logs)
 python scripts/run_qemu_demo.py --quiet
 
+# Reproducible run: pin the instruction clock (stable ordering on any host)
+python scripts/run_qemu_demo.py --quiet --icount-shift 7
+
+# Watch the guest screen: VNC server on localhost:5901
+python scripts/run_qemu_demo.py --display vnc
+#   then point any VNC viewer (TigerVNC, RealVNC, Remmina) at localhost:5901
+#   The installed QEMU build has only 'none' and 'dbus' display backends, so
+#   --display gtk / --display sdl fail fast with an explicit message. Rebuild
+#   QEMU with --enable-gtk or --enable-sdl to use them.
+
+# Keep the raw serial console as evidence
+python scripts/run_qemu_demo.py --quiet --save-console
+
 # Test 500 kbps bus timing
 python scripts/run_qemu_demo.py --bitrate 500000 --bg-burst 4
 
@@ -90,6 +108,63 @@ python scripts/run_qemu_demo.py --bitrate 0 --bg-burst 0 --quiet
 # Force rebuild of QNX binaries & IFS image before booting
 python scripts/run_qemu_demo.py --rebuild
 ```
+
+### 2b. The CAN bus analyser (instrument view, two feeds)
+```powershell
+# (a) the real QNX driver on the emulated SJA1000, live while the guest boots
+python scripts/can_scope.py --source qemu --live
+
+# (b) the deterministic C model scenario (abort Cases A/B/C) in ~2 s
+python scripts/can_scope.py --source sim
+
+# single self-contained capture, no local server (share/record this)
+python scripts/can_scope.py --source sim --static --no-open
+```
+The analyser is a logic-analyser style instrument, not a report: one shared
+time axis with
+
+- **CAN_H / CAN_L / differential waveforms** in volts at the real bit time
+  (both feeds drive real wire time: the bus advances by the programmed nominal
+  bit time, and the QEMU trace also carries the measured `bit_time_ns`),
+- a **protocol decode band** (`SOF · ID · RTR/IDE · DLC · DATA · CRC · ACK ·
+  EOF`) with ISO 11898 bit stuffing highlighted. CRC, ACK and EOF are decoded
+  from facts measured by the model — the trace carries `crc15`, the ACK slot
+  level and the exact stuffed `wire_bits`. Frames that never completed (clean
+  abort, arbitration loss) stop at the last bit they actually drove and the
+  pane says so instead of inventing a tail,
+- **bus-owner, IRQ and TX-state lanes** plus `CMR.AT` / arbitration-loss markers,
+- **SJA1000 register pane**: every real register write with offset and value —
+  the QEMU feed now traces the guest's actual PeliCAN writes (`MOD`, `IER`,
+  `BTR0/1`, the `TXB0` load and the `CMR` transmit request), and the sim feed
+  logs the model's writes,
+- **driver pane**: for the QEMU feed it shows the guest's own policy results —
+  FIFO vs PRIO vs PRIO_ABORT, the transmitted order, urgent latency and
+  abort req/ok/late (from `build/qnx/qemu-demo-phases.json`); for the sim feed
+  it shows the derived model metrics (latency, jitter, abort ratio, inversions),
+- a **frames dock** with payload bytes, outcome and one-click zoom to any frame.
+
+Drag to pan, wheel to zoom, `Fit`/`Frame` to reframe, `A`/`B` for time cursors.
+With `--live` the waveform grows as the guest transmits (the QEMU trace is
+line-buffered), so you watch the driver work on the wire.
+
+> The QEMU feed's `can_scope.py --live` runs the same demo as §2, so you can
+> also keep the terminal output next to the instrument.
+
+### 2c. Watch the C Simulation Timeline (report view)
+```powershell
+python scripts/run_sim_view.py --open
+```
+This builds `tests/sim/sim_demo`, runs the same deterministic scenario
+(priority inversion → arbitration losses → `CMR.AT` abort-race Case C → urgent
+preemption), and renders `build/sim/sim-timeline.html`: a self-contained,
+offline animation with a playhead, per-node frame bars, bit-level arbitration
+strips, and derived latency / jitter / abort / inversion metrics. The same data
+is written as NDJSON to `build/sim/sim-trace.ndjson`.
+
+> The QNX demo uses `-icount shift=auto`, which follows host speed, so with a
+> busy host the urgent frame can be delayed. Use `--icount-shift 7` when you
+> need the same ordering (`FIFO` → urgent last, `PRIO`/`PRIO_ABORT` → urgent
+> after `0x402`) on every run.
 
 ### 3. View the HTML Report & Virtual-Clock Bus Trace
 ```powershell
@@ -177,6 +252,24 @@ wsl -d Ubuntu -- bash -lc "cd '/mnt/c/Users/LOUJAN B/QNX' && make -C tests/drive
 wsl -d Ubuntu -- bash -lc "cd '/mnt/c/Users/LOUJAN B/QNX' && make -C tests/driver clean && make -C tests/driver CFLAGS='-std=c99 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -g' test"
 wsl -d Ubuntu -- bash -lc "cd '/mnt/c/Users/LOUJAN B/QNX' && make -C tests/sim clean && make -C tests/sim CFLAGS='-std=c99 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -g' test"
 ```
+
+### Determinism Check (`-icount shift=<fixed>`)
+`-icount shift=auto` follows host speed, so two cold boots produce the same
+event order but not the same virtual timestamps. A fixed shift pins the
+instruction clock and makes the run sequence reproducible:
+```powershell
+# cold boot x2: sequence + wire order are the pass criteria, bytes usually differ
+python scripts/check_determinism.py --runs 2 --icount-shift 7
+
+# record once, replay once: byte-identical canonical trace (the G3 artifact)
+python scripts/check_determinism.py --mode replay --icount-shift 7
+```
+The checker keeps every raw trace under `build/qnx/determinism/` and reports
+three independent criteria — exact bytes, event sequence, and DUT wire order —
+plus the residual timestamp drift. `--mode cold` exits non-zero only if the
+sequence or wire order diverges; `--mode replay` also requires exact bytes,
+and in that mode the recorded log is replayed so the trace is reproducible
+byte-for-byte (drift 0 ns).
 
 ---
 

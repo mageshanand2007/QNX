@@ -70,7 +70,7 @@ Per [Idea.md](file:///C:/Users/LOUJAN%20B/QNX/Idea.md), [ARCHITECTURE.md](file:/
    - Stored cleanly as [0001-timed-can-bus-sja1000-abort.patch](file:///C:/Users/LOUJAN%20B/QNX/qemu-patches/0001-timed-can-bus-sja1000-abort.patch) and applied/installed in WSL (`/usr/local/bin/qemu-system-x86_64`).
    - Adds QAPI-validated `CanBusProperties` (`bitrate`, `bg-burst`, `trace-file`) to `can-bus`.
    - **Zero regression:** When `bitrate=0` (default), stock QEMU zero-bit-time delivery is preserved unchanged.
-   - When `bitrate > 0`, `can_sja1000` locks `SR.TBS = 0` on `CMR.TR`, schedules arbitration (`13` / `33` bit times) and full Davis-2007 worst-case frame duration on `QEMU_CLOCK_VIRTUAL`, handles `CMR.AT` aborts cleanly vs. late, injects synthetic `0x300+i` background contention via `bg-burst`, and logs nanosecond NDJSON traces.
+   - When `bitrate > 0`, `can_sja1000` locks `SR.TBS = 0` on `CMR.TR`, schedules arbitration (`13` / `33` bit times) and the exact ISO-stuffed frame length (CRC-15 plus stuffing computed in the model; `SOF..EOF`), handles `CMR.AT` aborts cleanly vs. late, injects synthetic `0x300+i` background contention via `bg-burst`, and logs nanosecond NDJSON traces with `crc15`, the ACK slot level and `wire_bits`.
 
 3. **Zero-Heap C99 Core + Clean-Abort Tie-Breaking Fix**
    - [can_tx_core.c](file:///C:/Users/LOUJAN%20B/QNX/driver/can_tx_core.c), [frame_pool.c](file:///C:/Users/LOUJAN%20B/QNX/driver/frame_pool.c), and [queue.c](file:///C:/Users/LOUJAN%20B/QNX/driver/queue.c) compile cleanly under **both** Host GCC 15 (`-std=c99 -Wall -Wextra -Werror -pedantic` + ASan/UBSan) and QNX `qcc -Vgcc_ntox86_64` with zero code duplication (`guest/Makefile` links `../driver/*.c` directly).
@@ -92,12 +92,14 @@ Per [Idea.md](file:///C:/Users/LOUJAN%20B/QNX/Idea.md), [ARCHITECTURE.md](file:/
 
 | Layer / Component | Files | Build & Test Status | Notes |
 |---|---|---|---|
-| **Driver Core (L3)** | `driver/*.{h,c}`, `tests/driver/` | ✅ **12/12 PASS** (GCC 15 C99 + ASan/UBSan) | Frame pool, FIFO, Priority queue, Abort state machine |
-| **Standalone C Sim (L2/L3)** | `sim/*.{h,c}`, `tests/sim/` | ✅ **8/8 PASS** (GCC 15 C99 + ASan/UBSan) | 5 SJA1000/bus unit tests + 3 E2E driver+sim integration tests |
+| **Driver Core (L3)** | `driver/*.{h,c}`, `tests/driver/` | ✅ **12/12 PASS** (GCC C99 `-Werror -pedantic` + ASan/UBSan clean) | Frame pool 3, FIFO/Priority queue 3, TX core + abort state machine 6 |
+| **Standalone C Sim (L2/L3)** | `sim/*.{h,c}`, `tests/sim/` | ✅ **12/12 PASS** (GCC C99 `-Werror -pedantic` + ASan/UBSan clean) | 8 SJA1000/bus unit tests (incl. CRC-15 golden vectors + physical bit clock) + 4 E2E driver+sim integration tests |
 | **Python Host Pipeline (L0/L1)** | `refmodel/`, `host/`, `tests/host/` | ✅ **12/12 PASS** (`pytest`, `0.41s`) | Davis 2007 RTA, refmodel Cases A/B/C, oracle, SHA-256 determinism |
 | **Patched QEMU 9.2.4** | `qemu-patches/`, `/opt/qemu` | ✅ **Built & Installed** (`/usr/local/bin/qemu-system-x86_64`) | Both legacy (`bitrate=0`) and timed (`bitrate>0`) verified |
 | **QNX 8.0 Guest Driver + IFS (L4)** | `guest/qnx/`, `guest/workload/`, `guest/qnx-can.build` | ✅ **Builds & Boots Cleanly** (`qcc` + `mkifs`, `7/7` TX per phase) | `CAN_DEVCTL_TX_FRAME_RAW`, `SET_PRIO`, `GET_STATS`, IRQ 11 verified |
-| **Live Demo & HTML Report** | `scripts/run_qemu_demo.py` | ✅ **Verified** (`demo-report.html`, `qemu-demo-bus.ndjson`) | Tested at `20000` bps (`bg-burst=6`), `500000` bps (`bg-burst=4`), and `0` bps |
+| **Live Demo & HTML Report** | `scripts/run_qemu_demo.py` | ✅ **Verified** (`demo-report.html`, `qemu-demo-bus.ndjson`) | Tested at `20000` bps (`bg-burst=6`), `500000` bps (`bg-burst=4`), and `0` bps; trace now includes per-register writes (364 timestamped events: meta row + 27 frames + 260 register writes + timing markers); `--display vnc` serves the guest framebuffer on `localhost:5901` |
+| **Trace Metrics & Visual Replay** | `sim/metrics.{h,c}`, `tests/sim/sim_demo.c`, `scripts/run_sim_view.py`, `scripts/can_scope.py` | ✅ **Verified** (instrument + `sim-timeline.html`, `sim-trace.ndjson`) | Latency/jitter/abort-ratio/priority-inversion metrics (ARCHITECTURE §3.2) + offline animated timeline + bit-accurate bus analyser fed by either the C model or the live QNX driver |
+| **Determinism Campaign (`L5`)** | `scripts/check_determinism.py` | ✅ **Replay mode byte-identical; cold boots sequence-stable** | `--mode replay`: bytes/sequence/order **PASS**, drift 0 ns (364 events). `--mode cold`: sequence + DUT wire order **PASS**, SHA-256 bytes **FAIL** (host-load drift) |
 | **Momentics Target IFS (`qconn`)** | `guest/qnx-can-momentics.build` *(uncommitted WIP)* | ⚠️ **IN PROGRESS** | QNX + CAN pass (`7/7`), but `io-sock` failed (`if_up: network stack down: Bad file descriptor`), so `:8000` did not accept `qconn` yet |
 
 ---
@@ -117,7 +119,16 @@ Per [Idea.md](file:///C:/Users/LOUJAN%20B/QNX/Idea.md), [ARCHITECTURE.md](file:/
    - Review [docs/INTERFACES.md](file:///C:/Users/LOUJAN%20B/QNX/docs/INTERFACES.md) `[OPEN]` items (pool depth 32 vs 64, abort watchdog timeout, QEMU bus backend) and the ECC direction bit fix (`1=TX, 0=RX`) by both team members before merging `feature/qemu-simulation` into `main`.
    - Note `git` commits on `feature/qemu-simulation` touched `driver/can_tx_core.c` and `tests/driver/test_tx_core.c` for the `hw_frame_seq` tie-breaking bugfix — ensure Member 2 peer-reviews that diff prior to PR merge to `main`.
 5. **QEMU Campaign Determinism (`L5`):**
-   - Authoritative `-icount shift=...` cold-boot repeatability checks and SHA-256 trace hash comparisons across two independent QNX+QEMU runs (per [TOOLS_AND_TECHNOLOGIES.md §5.3](file:///C:/Users/LOUJAN%20B/QNX/TOOLS_AND_TECHNOLOGIES.md)) have not yet been automated into a `host/` campaign script.
+   - `scripts/check_determinism.py --runs 2 --icount-shift 7` reports three criteria for independent cold boots: **event sequence PASS, DUT wire order PASS, exact SHA-256 bytes FAIL** (host-load-dependent drift, measured 1.1–6.9 ms; last run 2.69 ms). Cold-boot byte equality is therefore not claimed.
+   - `scripts/check_determinism.py --mode replay --icount-shift 7` records one boot and replays it: **all three criteria PASS, drift 0 ns, SHA-256 identical** (364 events). That replay is the canonical G3 artifact; cold-boot byte determinism remains open.
+   - `run_qemu_demo.py --record/--replay` used to break when the log path contained a space (this repository lives under `C:\Users\LOUJAN B`), because the path was passed unquoted inside the QEMU command line. It is now shell-quoted, and the replay campaign above runs from the space-containing path.
+6. **CAN Analyser Decode Limits (`scripts/can_scope.py`):**
+   - Both feeds now carry register writes. The QEMU device model logs every guest write from `can_sja_mem_write()` (`reg_write` events, offset + value). The sim model logs its own writes.
+   - The guest driver uses `0x06/0x07/0x08` for `BTR0/BTR1/OCR` (its own layout), while the portable PeliCAN map puts them at `0x05/0x06/0x07`; the register pane therefore names offsets per feed instead of forcing one map.
+   - The full frame is decoded: `SOF · ID · RTR/IDE · DLC · DATA · CRC(15) · ACK · EOF`, with ISO 11898 stuffing. `crc15` is computed in C (`sim/wire.c`, and the same helpers in the QEMU model) with polynomial `0x4599`, init 0, no reflection, no final XOR, and the implementation is anchored by the CRC-15/CAN catalogue check value (`0x059E` for ASCII `"123456789"`) in a unit test. ACK is the measured slot level (dominant = a modelled receiver acknowledged). The exact stuffed `wire_bits` is likewise measured, so the decode can be cross-checked against the trace (`wire bits … matches the decoded stream`).
+   - A frame that never reached the end of the wire (clean abort, arbitration loss) decodes only the bits it actually drove. The detail pane prints `planned … bits` vs `wire bits N` with `partial drive, no CRC/ACK/EOF on the wire`; no CRC/ACK is ever displayed for an incomplete frame.
+   - Both feeds now advance by real wire time. The C model's `sim_bus_step()` only lets `dt_ns` elapse on an idle bus; SOF, arbitration and the on-wire remainder advance by the nominal bit time, and `wire_end_ns = arb_start_ns + wire_bits × bit_time`. The QEMU model sizes `tx_end_ns` from the exact stuffed length. Measured e2e: 8-byte standard frame = 113 bits = 226 µs at 500 kbps; a 2-byte frame = 83 bits; QEMU 8-byte frame = 120 bit cells at 20 kbps.
+
 
 ---
 
@@ -145,13 +156,41 @@ From **Windows PowerShell** in `C:\Users\LOUJAN B\QNX`:
    ```
    *(Add `--quiet` for summary table only, or `start build\qnx\demo-report.html` to view the offline HTML report and `build\qnx\qemu-demo-bus.ndjson` for virtual-clock bus events.)*
 
-2. **All Automated Host & C Test Suites:**
+   **Watch the guest screen:** `python scripts/run_qemu_demo.py --display vnc`, then point any VNC viewer at `localhost:5901` (verified reachable from Windows). The installed QEMU has only the `none`/`dbus` display backends, so `--display gtk|sdl` fail fast with an explicit message.
+
+   **Reproducible ordering:** add `--icount-shift 7`. With the default `shift=auto` the honest result is host-speed dependent — on a busy host the urgent frame can be delayed even in `PRIO_ABORT`.
+
+2. **The CAN bus analyser — the instrument view (recommended for "see the hardware"):**
+   ```powershell
+   python scripts/can_scope.py --source qemu --live   # live QNX driver on emulated SJA1000
+   python scripts/can_scope.py --source sim           # C model, abort Cases A/B/C, ~2 s
+   ```
+   One shared time axis: CAN_H / CAN_L / differential waveform at the real
+   bit time, protocol decode (SOF..DATA, measured CRC-15 / ACK / EOF, ISO
+   stuffing), bus-owner / IRQ / TX-state lanes, the SJA1000
+   register pane (sim feed logs every register write, TXB included), the
+   driver policy pane (real guest FIFO / PRIO / PRIO_ABORT results when fed by
+   `--source qemu`), and a frames dock with payload bytes and click-to-zoom.
+   `--static` writes one self-contained capture to `build/instrument/can-scope.html`.
+
+3. **Watch the Standalone C Simulation Timeline (report view, no QNX boot):**
+   ```powershell
+   python scripts/run_sim_view.py --open
+   ```
+   Builds `tests/sim/sim_demo`, replays a priority-inversion → arbitration-loss → `CMR.AT` Case C → urgent-preemption scenario, and opens `build\sim\sim-timeline.html` — an offline animation with a playhead, per-node frame bars, bit-level arbitration strips and the four ARCHITECTURE §3.2 metrics.
+
+4. **All Automated Host & C Test Suites:**
    ```powershell
    python scripts/run_host_tests.py
    wsl -d Ubuntu -- bash -lc "cd '/mnt/c/Users/LOUJAN B/QNX' && make -C tests/driver test && make -C tests/sim test"
    ```
 
-3. **Clean QNX Guest + IFS Rebuild:**
+5. **Determinism Check (two independent cold boots):**
+   ```powershell
+   python scripts/check_determinism.py --runs 2 --icount-shift 7
+   ```
+
+6. **Clean QNX Guest + IFS Rebuild:**
    ```powershell
    cmd /c "call C:\QNX\qnx800\qnxsdp-env.bat >nul && make -C guest clean && make -C guest ifs"
    ```
@@ -170,5 +209,5 @@ From **Windows PowerShell** in `C:\Users\LOUJAN B\QNX`:
 2. Feed `build/qnx/qemu-demo-bus.ndjson` directly into [host/oracle.py](file:///C:/Users/LOUJAN%20B/QNX/host/oracle.py) and [host/verdict.py](file:///C:/Users/LOUJAN%20B/QNX/host/verdict.py) so QNX+QEMU runs produce formal `PASS`/`VIOLATION` verdicts alongside `refmodel/`.
 
 ### P2 — Determinism Campaign (`L5`) & Integration to `main`
-1. Run two cold boots under QEMU TCG single-vCPU `-icount` and compare SHA-256 hashes of canonical traces.
+1. Close the remaining byte-level determinism gap: `scripts/check_determinism.py` already proves the event sequence and DUT wire order are stable under `-icount shift=7`, but trace bytes still differ by ~7 ms of timestamp drift. Pin or canonicalise timestamps (or find the residual non-deterministic path in the QEMU CAN model) before claiming G3.
 2. Conduct cross-member peer review (`driver/` vs `sim/` vs `docs/INTERFACES.md`), resolve `[OPEN]` items, and merge `feature/qemu-simulation` into `main` via PR.

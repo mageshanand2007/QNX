@@ -171,7 +171,7 @@ static void test_e2e_fifo_vs_prio_abort_preemption(void)
     assert(stats.arbitration_losses == 1u);
     assert(stats.frames_transmitted == 2u);
     assert(sim_trace_count_type(&trace, SIM_EV_ABORT_RESOLVED_CLEAN) == 1u);
-    assert(sim_trace_count_type(&trace, SIM_EV_TX_ACK) == 2u);
+    assert(sim_trace_count_node_type(&trace, SIM_EV_TX_ACK, SIM_SJA1000_NODE_ID) == 2u);
 
     printf("  -> PASS\n");
 }
@@ -280,6 +280,14 @@ static void test_e2e_priority_tie_and_formats(void)
     assert(core.state == CAN_TX_STATE_IDLE);
     assert(tracker.tx_count == 5u);
     assert(tracker.tx_order[0] == 0x500u);
+    /*
+     * The driver's software PRIO queue is keyed on the raw can_id
+     * (docs/INTERFACES.md section 6.1), so 0x080 is dequeued before 0x100
+     * even though the extended frame's 11-bit base ID (0x000) would outrank
+     * it in a simultaneous bus arbitration. The bus-level comparison of
+     * mixed formats is exercised separately by
+     * test_e2e_mixed_format_arbitration().
+     */
     assert(tracker.tx_order[1] == 0x080u);
     assert(tracker.tx_order[2] == 0x100u);
     assert(tracker.tx_order[3] == 0x200u && tracker.tx_first_byte[3] == 0xA1u);
@@ -292,12 +300,96 @@ static void test_e2e_priority_tie_and_formats(void)
     printf("  -> PASS\n");
 }
 
+/* ========================================================================= */
+/* E2E Test: Mixed Standard/Extended/RTR Bus Arbitration                     */
+/* ========================================================================= */
+static void test_e2e_mixed_format_arbitration(void)
+{
+    sja1000_dev_t dev;
+    sim_trace_t trace;
+    sim_bus_t bus;
+    can_tx_core_t core;
+    e2e_tracker_t tracker;
+    can_tx_stats_t stats;
+    const sja1000_hal_t *hal;
+    const sim_can_bus_packet_t *pkt;
+
+    printf("[TEST] E2E mixed-format bus arbitration (base ID and IDE)...\n");
+
+    /*
+     * Scenario 1: extended 0x100 has 11-bit base ID 0x000, so it must beat
+     * standard RTR 0x080 when both contend in the same arbitration round.
+     */
+    {
+        can_frame_t f_std_rtr = make_frame(0x080u, 0u, 0x00u, CAN_FLAG_RTR);
+        can_frame_t f_ext     = make_frame(0x100u, 2u, 0x60u, CAN_FLAG_EXTENDED);
+
+        setup_sim_and_driver(&dev, &trace, &bus, &core, CAN_TX_POLICY_PRIO, &tracker);
+
+        /* Driver owns the standard RTR frame; extended frame is bus traffic. */
+        assert(can_tx_enqueue(&core, &f_std_rtr) == CAN_STATUS_OK);
+        assert(sim_bus_inject(&bus, 1u, &f_ext) == true);
+
+        step_and_service_irq(&bus, &dev, &core, 1000u); /* PENDING -> ARBITRATING */
+        step_and_service_irq(&bus, &dev, &core, 1000u); /* Resolve */
+
+        pkt = sim_bus_winner(&bus);
+        assert(pkt != NULL);
+        assert(pkt->sender_node_id == 1u);
+        assert(pkt->frame.can_id == 0x100u);
+        assert((pkt->frame.flags & CAN_FLAG_EXTENDED) != 0);
+
+        /* 0x080 vs base 0x000 first differs at ID bit 3; controller retries. */
+        hal = sja1000_get_hal(&dev);
+        assert(hal != NULL);
+        assert((hal->read_reg(hal->user_ctx, SJA1000_REG_ALC) & 0x1Fu) == 3u);
+        assert(sja1000_tx_phase(&dev) == SJA1000_TX_PENDING);
+        assert(core.state == CAN_TX_STATE_TRANSMITTING);
+        assert(can_tx_get_stats(&core, &stats) == CAN_STATUS_OK);
+        assert(stats.arbitration_losses == 1u);
+    }
+
+    /*
+     * Scenario 2: with the same 11-bit base ID, standard RTR drives IDE
+     * dominant and must beat the extended frame, which drives SRR then IDE
+     * recessive.
+     */
+    {
+        can_frame_t f_std_rtr = make_frame(0x155u, 0u, 0x00u, CAN_FLAG_RTR);
+        can_frame_t f_ext     = make_frame(0x155u << 18, 2u, 0x70u, CAN_FLAG_EXTENDED);
+
+        setup_sim_and_driver(&dev, &trace, &bus, &core, CAN_TX_POLICY_PRIO, &tracker);
+
+        assert(can_tx_enqueue(&core, &f_std_rtr) == CAN_STATUS_OK);
+        assert(sim_bus_inject(&bus, 1u, &f_ext) == true);
+
+        step_and_service_irq(&bus, &dev, &core, 1000u); /* PENDING -> ARBITRATING */
+        step_and_service_irq(&bus, &dev, &core, 1000u); /* Controller wins on IDE */
+        assert(sja1000_tx_phase(&dev) == SJA1000_TX_ON_BUS);
+
+        step_and_service_irq(&bus, &dev, &core, 1000u); /* ON_WIRE -> ACK */
+        pkt = sim_bus_winner(&bus);
+        assert(pkt != NULL);
+        assert(pkt->sender_node_id == SIM_SJA1000_NODE_ID);
+        assert(pkt->frame.can_id == 0x155u);
+        assert((pkt->frame.flags & CAN_FLAG_RTR) != 0);
+        assert((pkt->frame.flags & CAN_FLAG_EXTENDED) == 0);
+
+        assert(core.state == CAN_TX_STATE_IDLE);
+        assert(tracker.tx_count == 1u);
+        assert(tracker.tx_order[0] == 0x155u);
+    }
+
+    printf("  -> PASS\n");
+}
+
 int main(void)
 {
     printf("=== Starting Sim + Driver End-to-End Integration Tests ===\n");
     test_e2e_fifo_vs_prio_abort_preemption();
     test_e2e_late_abort_race();
     test_e2e_priority_tie_and_formats();
+    test_e2e_mixed_format_arbitration();
     printf("=== All Sim + Driver Integration Tests PASSED ===\n");
     return 0;
 }

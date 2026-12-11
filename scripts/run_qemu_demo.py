@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -35,20 +36,68 @@ def ensure_ifs(rebuild: bool = False) -> Path:
     return ifs
 
 
+def available_display_backends() -> List[str]:
+    """Display backend types this QEMU build actually supports (probed in WSL)."""
+    try:
+        res = subprocess.run(
+            ["wsl", "-d", "Ubuntu", "--", "bash", "-lc",
+             "qemu-system-x86_64 -display help 2>&1"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    backends: List[str] = []
+    for line in res.stdout.splitlines():
+        name = line.strip()
+        if name and " " not in name:
+            backends.append(name)
+    return backends
+
+
+def check_display_backend(display: str) -> None:
+    """Fail with an actionable message instead of QEMU's cryptic one."""
+    if display in ("none", "vnc"):
+        return
+    supported = available_display_backends()
+    if display in supported:
+        return
+    raise SystemExit(
+        f"[DEMO] ERROR: this QEMU build has no '{display}' display backend "
+        f"(reported types: {', '.join(supported) or 'unknown'}).\n"
+        f"       Use --display vnc, then connect any VNC viewer to "
+        f"localhost:5901,\n"
+        f"       or rebuild QEMU with --enable-gtk / --enable-sdl."
+    )
+
+
 def run_live_qemu(bitrate: int, bg_burst: int, timeout_s: int, stream: bool,
-               record: str = "", replay: str = "") -> List[str]:
+               record: str = "", replay: str = "", display: str = "none",
+               icount_shift: str = "auto") -> List[str]:
     wsl_root = to_wsl_path(ROOT)
     trace_rel = "build/qnx/qemu-demo-bus.ndjson"
     rr = ""
+    # QEMU parses this as an object property inside a shell command line, so the
+    # file name must be quoted: the repository path contains a space.
     if record:
-        rr = f",rr=record,rrfile={record}"
+        rr = f",rr=record,rrfile={shlex.quote(record)}"
     elif replay:
-        rr = f",rr=replay,rrfile={replay}"
-    icount = f"-icount shift=auto{rr}"
+        rr = f",rr=replay,rrfile={shlex.quote(replay)}"
+    icount = f"-icount shift={icount_shift}{rr}"
+    if display == "none":
+        display_args = "-nographic"
+    elif display == "vnc":
+        # GPU-less guest: serial stays on stdio, the framebuffer is on :1.
+        # Bind 0.0.0.0 so a Windows-side VNC viewer can reach it through
+        # WSL2 localhost forwarding.
+        display_args = "-display none -vnc 0.0.0.0:1 -serial mon:stdio"
+    else:
+        check_display_backend(display)
+        display_args = f"-display {display} -serial mon:stdio"
     qemu_cmd = (
         f"cd '{wsl_root}' && "
         f"qemu-system-x86_64 -machine pc -cpu max -m 512M -smp 1 "
-        f"{icount} -nographic -no-reboot "
+        f"{icount} {display_args} -no-reboot "
         f"-object can-bus,id=canbus0,bitrate={bitrate},bg-burst={bg_burst},trace-file={trace_rel} "
         f"-device kvaser_pci,canbus=canbus0 "
         f"-kernel build/qnx/qnx-can.ifs"
@@ -183,12 +232,32 @@ def main() -> int:
     parser.add_argument("--quiet", action="store_true", help="Suppress raw QEMU serial boot log")
     parser.add_argument("--record", default="", help="QEMU replay record file (WSL path) for deterministic capture")
     parser.add_argument("--replay", default="", help="QEMU replay file to replay for bit-identical run")
+    parser.add_argument("--display", choices=["none", "gtk", "sdl", "vnc"], default="none",
+                        help="Show the QNX guest visually: VNC on localhost:5901 (works with "
+                             "the stock QEMU build), or a gtk/sdl window if QEMU was built "
+                             "with that backend")
+    parser.add_argument("--icount-shift", default="auto",
+                        help="QEMU icount shift: 'auto' (host speed dependent) or a fixed "
+                             "integer such as 7 for instruction-deterministic campaigns")
+    parser.add_argument("--save-console", action="store_true",
+                        help="Store the raw serial console in build/qnx/demo-console.log")
     args = parser.parse_args()
 
+    check_display_backend(args.display)
     ensure_ifs(rebuild=args.rebuild)
     print(f"[DEMO] Booting QNX 8.0 on QEMU (bitrate={args.bitrate} bps, bg-burst={args.bg_burst})...")
+    if args.display == "vnc":
+        print("[DEMO] VNC server on localhost:5901 - connect with any VNC viewer "
+              "(monitor stays in this terminal; Ctrl+A then X to quit).")
+    elif args.display in ("gtk", "sdl"):
+        print(f"[DEMO] Opening a QEMU {args.display} window (requires WSLg or a local X display).")
     lines = run_live_qemu(args.bitrate, args.bg_burst, args.timeout, stream=not args.quiet,
-                          record=args.record, replay=args.replay)
+                          record=args.record, replay=args.replay, display=args.display,
+                          icount_shift=args.icount_shift)
+    if args.save_console:
+        console_path = ROOT / "build" / "qnx" / "demo-console.log"
+        console_path.write_text("\n".join(lines), encoding="utf-8", errors="replace")
+        print(f"[DEMO] Serial console saved to: {console_path}")
     phases = parse_results(lines)
 
     print("\n=== QNX 8.0 Paired CAN Policy Comparison ===")
@@ -209,7 +278,15 @@ def main() -> int:
 
     report_path = ROOT / "build" / "qnx" / "demo-report.html"
     write_html_report(phases, ROOT / "build" / "qnx" / "qemu-demo-bus.ndjson", report_path)
+    # Sidecar so the bus analyser can show the real driver policy results
+    # (FIFO / PRIO / PRIO_ABORT) next to the wire, without inventing timestamps.
+    phases_path = ROOT / "build" / "qnx" / "qemu-demo-phases.json"
+    phases_path.write_text(
+        json.dumps({"bitrate": args.bitrate, "phases": phases}, indent=2),
+        encoding="utf-8",
+    )
     print(f"\n[DEMO] HTML report saved to: {report_path}")
+    print(f"[DEMO] Driver phase data: {phases_path}")
     print(f"[DEMO] Virtual-clock CAN bus trace: {ROOT / 'build' / 'qnx' / 'qemu-demo-bus.ndjson'}")
     return 0
 

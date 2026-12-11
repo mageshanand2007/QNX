@@ -8,24 +8,37 @@ static uint64_t dev_time(const sja1000_dev_t *dev)
     return *dev->time_ns;
 }
 
-static void log_ev(sja1000_dev_t *dev, sim_event_type_t type, uint32_t can_id, uint8_t detail)
-{
-    sim_trace_log(dev->trace, type, dev_time(dev), can_id, SIM_SJA1000_NODE_ID, detail);
-}
-
-static uint32_t current_tx_id(const sja1000_dev_t *dev)
+/* Log a TX-side event together with the frame format flags. */
+static void log_tx_ev(sja1000_dev_t *dev, sim_event_type_t type, uint8_t detail)
 {
     can_frame_t frame;
 
     if (!sja1000_decode_tx(dev, &frame)) {
-        return 0;
+        return;
     }
-    return frame.can_id;
+    if (type == SIM_EV_TX_ACK) {
+        sim_trace_log_wire(dev->trace, type, dev_time(dev), &frame,
+                           SIM_SJA1000_NODE_ID, detail,
+                           dev->wire_crc15, dev->wire_ack, dev->wire_bits);
+        return;
+    }
+    sim_trace_log_frame(dev->trace, type, dev_time(dev), &frame,
+                        SIM_SJA1000_NODE_ID, detail);
 }
 
 static void refresh_irq(sja1000_dev_t *dev)
 {
-    dev->irq_line = (dev->ir & dev->ier) != 0;
+    bool next = (dev->ir & dev->ier) != 0;
+
+    /*
+     * Record only real 0 -> 1 transitions of the modelled interrupt line.
+     * This is the "IRQ Trigger" observation from ARCHITECTURE.md section 3.2,
+     * not a fabricated ISR-entry probe.
+     */
+    if (next && !dev->irq_line) {
+        log_tx_ev(dev, SIM_EV_IRQ_ASSERT, dev->ir);
+    }
+    dev->irq_line = next;
 }
 
 static void set_status_idle_buffer(sja1000_dev_t *dev, bool complete)
@@ -42,18 +55,17 @@ static void set_status_idle_buffer(sja1000_dev_t *dev, bool complete)
 
 static void release_tx_buffer(sja1000_dev_t *dev, bool complete, sim_event_type_t how, uint8_t detail)
 {
-    uint32_t can_id = current_tx_id(dev);
     bool was_locked = (dev->sr & SJA1000_SR_TBS) == 0;
 
     dev->tx_phase = SJA1000_TX_IDLE;
     dev->abort_request = false;
     set_status_idle_buffer(dev, complete);
+    if (how != (sim_event_type_t)0) {
+        log_tx_ev(dev, how, detail);
+    }
     if (was_locked) {
         dev->ir |= SJA1000_IR_TI;
         refresh_irq(dev);
-    }
-    if (how != (sim_event_type_t)0) {
-        log_ev(dev, how, can_id, detail);
     }
 }
 
@@ -157,6 +169,10 @@ void sja1000_init(sja1000_dev_t *dev)
     dev->cdr = 0x80u; /* PeliCAN mode */
     dev->rx_pending = false;
     dev->irq_line = false;
+    dev->bit_time_ns = SJA1000_BIT_TIME_NS_DEFAULT;
+    dev->wire_crc15 = 0u;
+    dev->wire_bits = 0u;
+    dev->wire_ack = 0u;
     dev->tx_phase = SJA1000_TX_IDLE;
     dev->abort_request = false;
     dev->trace = NULL;
@@ -173,6 +189,66 @@ void sja1000_init(sja1000_dev_t *dev)
     dev->hal.user_ctx = dev;
     dev->hal.read_reg = sja1000_read_reg;
     dev->hal.write_reg = sja1000_write_reg;
+}
+
+bool sja1000_init_timing(sja1000_dev_t *dev,
+                         uint32_t clock_hz,
+                         uint32_t bitrate_bps)
+{
+    uint32_t brp;
+
+    if (dev == NULL || clock_hz == 0u || bitrate_bps == 0u) {
+        return false;
+    }
+
+    /*
+     * Bounded search (BRP is a 6-bit field). For every prescaler that divides
+     * the oscillator exactly, keep the total bit time within the SJA1000
+     * limit of 8..25 time quanta and place the sample point near 87.5 %.
+     */
+    for (brp = 1u; brp <= 64u; brp++) {
+        uint32_t divisor = bitrate_bps * brp;
+        uint32_t total_tq;
+        uint32_t tseg2;
+        uint32_t tseg1;
+
+        if (divisor == 0u || (clock_hz % divisor) != 0u) {
+            continue;
+        }
+        total_tq = clock_hz / divisor;
+        if (total_tq < 8u || total_tq > 25u) {
+            continue;
+        }
+
+        tseg2 = total_tq / 8u;
+        if (tseg2 < 2u) {
+            tseg2 = 2u;
+        }
+        if (tseg2 > 8u || total_tq < (tseg2 + 3u)) {
+            continue;
+        }
+        tseg1 = total_tq - 1u - tseg2;
+        if (tseg1 < 2u || tseg1 > 16u) {
+            continue;
+        }
+
+        /* SJW = 1 tq, BRP encoded as BRP-1, TSEG1/TSEG2 encoded as value-1. */
+        dev->btr0 = (uint8_t)((brp - 1u) & 0x3Fu);
+        dev->btr1 = (uint8_t)(((tseg2 - 1u) << 4) | (tseg1 - 1u));
+        dev->bit_time_ns = (uint32_t)
+            (((uint64_t)1000000000u * (uint64_t)brp * (uint64_t)total_tq) / (uint64_t)clock_hz);
+        return true;
+    }
+
+    return false;
+}
+
+uint32_t sja1000_bit_time_ns(const sja1000_dev_t *dev)
+{
+    if (dev == NULL) {
+        return 0u;
+    }
+    return dev->bit_time_ns;
 }
 
 void sja1000_bind_trace(sja1000_dev_t *dev, sim_trace_t *trace, uint64_t *time_ns)
@@ -277,13 +353,11 @@ void sja1000_on_arbitration_start(sja1000_dev_t *dev)
     dev->tx_phase = SJA1000_TX_ARBITRATING;
     dev->sr |= SJA1000_SR_TS;
     dev->sr &= (uint8_t)~SJA1000_SR_RS;
-    log_ev(dev, SIM_EV_BUS_ARB_START, current_tx_id(dev), 0);
+    log_tx_ev(dev, SIM_EV_BUS_ARB_START, 0);
 }
 
 void sja1000_on_arbitration_lost(sja1000_dev_t *dev, uint8_t bit_pos)
 {
-    uint32_t can_id;
-
     if (dev == NULL) {
         return;
     }
@@ -291,10 +365,9 @@ void sja1000_on_arbitration_lost(sja1000_dev_t *dev, uint8_t bit_pos)
         return;
     }
 
-    can_id = current_tx_id(dev);
     dev->alc = (uint8_t)(bit_pos & 0x1Fu);
     dev->ir |= SJA1000_IR_ALI;
-    log_ev(dev, SIM_EV_BUS_ARB_LOST, can_id, dev->alc);
+    log_tx_ev(dev, SIM_EV_BUS_ARB_LOST, dev->alc);
 
     if (dev->abort_request) {
         release_tx_buffer(dev, false, SIM_EV_ABORT_RESOLVED_CLEAN, dev->alc);
@@ -318,6 +391,19 @@ void sja1000_on_arbitration_won(sja1000_dev_t *dev)
     dev->sr |= SJA1000_SR_TS;
 }
 
+void sja1000_set_wire_meta(sja1000_dev_t *dev,
+                           uint16_t crc15,
+                           uint8_t ack,
+                           uint16_t wire_bits)
+{
+    if (dev == NULL) {
+        return;
+    }
+    dev->wire_crc15 = (uint16_t)(crc15 & 0x7FFFu);
+    dev->wire_ack = (uint8_t)(ack ? 1u : 0u);
+    dev->wire_bits = wire_bits;
+}
+
 void sja1000_on_transmit_ack(sja1000_dev_t *dev)
 {
     sim_event_type_t how = SIM_EV_TX_ACK;
@@ -327,7 +413,7 @@ void sja1000_on_transmit_ack(sja1000_dev_t *dev)
     }
 
     if (dev->abort_request) {
-        log_ev(dev, SIM_EV_TX_ACK, current_tx_id(dev), 0);
+        log_tx_ev(dev, SIM_EV_TX_ACK, 0);
         how = SIM_EV_ABORT_RESOLVED_LATE;
     }
     release_tx_buffer(dev, true, how, 0);
@@ -347,7 +433,7 @@ void sja1000_on_transmit_error(sja1000_dev_t *dev, uint8_t ecc)
 
     dev->ecc = ecc;
     dev->ir |= SJA1000_IR_BEI;
-    log_ev(dev, SIM_EV_BUS_ERROR, current_tx_id(dev), ecc);
+    log_tx_ev(dev, SIM_EV_BUS_ERROR, ecc);
 
     previous = dev->txerr;
     next = (uint16_t)dev->txerr + 8u;
@@ -475,13 +561,11 @@ static void command_transmit(sja1000_dev_t *dev)
     dev->sr &= (uint8_t)~SJA1000_SR_TBS;
     dev->sr &= (uint8_t)~SJA1000_SR_TCS;
     dev->sr |= SJA1000_SR_TS;
-    log_ev(dev, SIM_EV_HW_LOAD, current_tx_id(dev), 0);
+    log_tx_ev(dev, SIM_EV_HW_LOAD, 0);
 }
 
 static void command_abort(sja1000_dev_t *dev)
 {
-    uint32_t can_id;
-
     if ((dev->mod & SJA1000_MOD_RM) != 0) {
         return;
     }
@@ -489,8 +573,7 @@ static void command_abort(sja1000_dev_t *dev)
         return;
     }
 
-    can_id = current_tx_id(dev);
-    log_ev(dev, SIM_EV_ABORT_ISSUED, can_id, 0);
+    log_tx_ev(dev, SIM_EV_ABORT_ISSUED, 0);
 
     /*
      * Bus is still idle: SOF has not started, so the abort completes now.
@@ -516,6 +599,13 @@ void sja1000_write_reg(void *user_ctx, uint8_t reg_offset, uint8_t val)
     }
 
     in_reset = (dev->mod & SJA1000_MOD_RM) != 0;
+
+    /*
+     * Probe: record the physical register write before it takes effect, so a
+     * host instrument can show the real register timeline (offset, value).
+     * This is observation only; it never changes device behaviour.
+     */
+    sim_trace_log_reg(dev->trace, dev_time(dev), reg_offset, val);
 
     switch (reg_offset) {
     case SJA1000_REG_MOD:

@@ -10,6 +10,11 @@
 #define SIM_SJA1000_NODE_ID 0u
 #define SIM_SJA1000_REG_COUNT 32u
 
+/** Default SJA1000 oscillator and bus speed from ARCHITECTURE.md ADR-3. */
+#define SJA1000_CLOCK_HZ_DEFAULT 16000000u
+#define SJA1000_BITRATE_DEFAULT  500000u
+#define SJA1000_BIT_TIME_NS_DEFAULT 2000u
+
 /**
  * Transmit phase of the single PeliCAN TX buffer.
  * PENDING means CMR.TR was accepted and SOF has not started.
@@ -61,6 +66,10 @@ typedef struct sja1000_dev {
     uint8_t  amr[4];
     bool     rx_pending;
     bool     irq_line;
+    uint32_t bit_time_ns;
+    uint16_t wire_crc15;
+    uint16_t wire_bits;
+    uint8_t  wire_ack;
     sja1000_tx_phase_t tx_phase;
     bool     abort_request;
     sja1000_hal_t hal;
@@ -69,6 +78,23 @@ typedef struct sja1000_dev {
 } sja1000_dev_t;
 
 void sja1000_init(sja1000_dev_t *dev);
+
+/**
+ * Program the nominal bit timing from the controller oscillator clock and the
+ * requested bus bit rate (ARCHITECTURE.md ADR-3). Chooses a baud-rate
+ * prescaler in 1..64 and a total of 8..25 time quanta with a ~87.5 % sample
+ * point, then writes BTR0/BTR1 exactly as the datasheet encoding requires.
+ *
+ * Call while the controller is in reset mode so the values stick, matching
+ * the real device. Returns false when the (clock, bitrate) pair cannot be
+ * represented without an out-of-range prescaler or segment.
+ */
+bool sja1000_init_timing(sja1000_dev_t *dev,
+                         uint32_t clock_hz,
+                         uint32_t bitrate_bps);
+
+/** Nominal bit time in nanoseconds (2000 ns for 16 MHz / 500 kbps). */
+uint32_t sja1000_bit_time_ns(const sja1000_dev_t *dev);
 
 void sja1000_bind_trace(sja1000_dev_t *dev, sim_trace_t *trace, uint64_t *time_ns);
 
@@ -97,6 +123,16 @@ void sja1000_on_arbitration_start(sja1000_dev_t *dev);
 void sja1000_on_arbitration_lost(sja1000_dev_t *dev, uint8_t bit_pos);
 
 void sja1000_on_arbitration_won(sja1000_dev_t *dev);
+
+/**
+ * Attach the wire facts of the frame that is about to complete so the TX_ACK
+ * trace event carries the measured CRC, ACK slot and stuffed bit count.
+ * Call immediately before sja1000_on_transmit_ack().
+ */
+void sja1000_set_wire_meta(sja1000_dev_t *dev,
+                           uint16_t crc15,
+                           uint8_t ack,
+                           uint16_t wire_bits);
 
 /** Frame fully transmitted and acknowledged. */
 void sja1000_on_transmit_ack(sja1000_dev_t *dev);

@@ -39,13 +39,18 @@ typedef enum sim_bus_phase {
 } sim_bus_phase_t;
 
 /**
- * Event-stepped virtual CAN bus. Time advances only when the caller
- * steps the bus. This is not a QEMU virtual-clock model.
+ * Event-stepped virtual CAN bus. The bus drives one bit at the controller's
+ * programmed nominal bit time while a frame is on the wire; the caller's
+ * dt_ns only advances an idle bus. This is not a QEMU virtual-clock model.
  */
 typedef struct sim_bus {
     sja1000_dev_t   *controller;
     sim_trace_t     *trace;
     uint64_t         time_ns;
+    uint64_t         arb_start_ns;  /**< SOF time of the current attempt */
+    uint64_t         wire_end_ns;   /**< end of EOF for the current frame */
+    uint16_t         wire_crc15;    /**< CRC of the frame on the wire */
+    uint16_t         wire_bits;     /**< stuffed bits SOF..EOF */
     sim_bus_phase_t  phase;
     sim_fault_t      fault;
     sim_injector_t   injectors[SIM_BUS_MAX_INJECTORS];
@@ -66,8 +71,13 @@ bool sim_bus_inject(sim_bus_t *bus, uint8_t node_id, const can_frame_t *frame);
 void sim_bus_set_fault(sim_bus_t *bus, sim_fault_t fault);
 
 /**
- * Advance one bus phase: idle to arbitration, arbitration to win/loss,
- * or on-wire to ACK / error. dt_ns is added to the virtual timestamp.
+ * Advance one bus phase.
+ *
+ * dt_ns advances the clock only while the bus is idle. Once arbitration starts
+ * the model drives real bit times: each arbitration bit and every remaining
+ * frame bit costs the controller's programmed nominal bit time, so the ACK
+ * timestamp is exactly SOF + stuffed_bits * bit_time. A 3-bit inter-frame space
+ * is added after a completed frame.
  */
 void sim_bus_step(sim_bus_t *bus, uint64_t dt_ns);
 
