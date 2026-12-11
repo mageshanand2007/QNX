@@ -60,10 +60,12 @@ static int send_frame(int fd, uint32_t mid, uint8_t dlc, uint8_t tag)
     return 0;
 }
 
-static int run_phase(int fd, const char *policy_name, uint32_t policy_id, unsigned low_burst)
+static int run_phase(int fd, const char *policy_name, uint32_t policy_id,
+                     unsigned low_burst, unsigned urgent_after)
 {
     submit_record_t records[MAX_BURST_FRAMES + 1u];
     unsigned rec_count = 0u;
+    int urgent_sent = 0;
 
     if (policy_id != UINT32_MAX) {
         int prc = devctl(fd, CAN_DEVCTL_SET_PRIO, &policy_id, sizeof(policy_id), NULL);
@@ -79,7 +81,10 @@ static int run_phase(int fd, const char *policy_name, uint32_t policy_id, unsign
 
     uint64_t t_start = now_us();
 
-    /* Tight submission burst without printf() stalls so SJA1000 TX buffer + bus contend */
+    /* Tight submission burst without printf() stalls so SJA1000 TX buffer + bus contend.
+     * With -u N the urgent frame is submitted right after the Nth low frame, which
+     * targets the abort at a frame still inside its arbitration window (Case A)
+     * instead of one already transmitting its data phase (Case B). */
     for (unsigned i = 0; i < low_burst; i++) {
         uint32_t low_id = 0x400u + i;
         if (send_frame(fd, low_id, 8u, (uint8_t)i) != 0) {
@@ -89,16 +94,29 @@ static int run_phase(int fd, const char *policy_name, uint32_t policy_id, unsign
         records[rec_count].t_us = now_us();
         records[rec_count].is_urgent = 0;
         rec_count++;
+
+        if (!urgent_sent && (i + 1u) >= urgent_after) {
+            if (send_frame(fd, 0x050u, 8u, 0xAAu) != 0) {
+                return -1;
+            }
+            records[rec_count].id = 0x050u;
+            records[rec_count].t_us = now_us();
+            records[rec_count].is_urgent = 1;
+            rec_count++;
+            urgent_sent = 1;
+        }
     }
 
     /* Urgent high-priority frame to trigger preemptive CMR.AT abort race */
-    if (send_frame(fd, 0x050u, 8u, 0xAAu) != 0) {
-        return -1;
+    if (!urgent_sent) {
+        if (send_frame(fd, 0x050u, 8u, 0xAAu) != 0) {
+            return -1;
+        }
+        records[rec_count].id = 0x050u;
+        records[rec_count].t_us = now_us();
+        records[rec_count].is_urgent = 1;
+        rec_count++;
     }
-    records[rec_count].id = 0x050u;
-    records[rec_count].t_us = now_us();
-    records[rec_count].is_urgent = 1;
-    rec_count++;
 
     /* Wait for all timed bus frames + background contention to settle */
     usleep(180000);
@@ -126,13 +144,18 @@ int main(int argc, char *argv[])
 {
     const char *dev_path = "/dev/can0/tx0";
     unsigned low_burst = 6u;
+    unsigned urgent_after = 0u;   /* 0 = after the whole burst */
+    int race_only = 0;            /* -r: one PRIO_ABORT phase with early urgent */
     int paired_all = 0;
     int opt;
 
-    while ((opt = getopt(argc, argv, "ad:n:")) != -1) {
+    while ((opt = getopt(argc, argv, "ad:n:u:r")) != -1) {
         switch (opt) {
         case 'a':
             paired_all = 1;
+            break;
+        case 'r':
+            race_only = 1;
             break;
         case 'd':
             dev_path = optarg;
@@ -143,10 +166,16 @@ int main(int argc, char *argv[])
                 low_burst = MAX_BURST_FRAMES;
             }
             break;
+        case 'u':
+            urgent_after = (unsigned)atoi(optarg);
+            break;
         default:
-            fprintf(stderr, "Usage: %s [-a] [-d /dev/can0/tx0] [-n low_burst_count]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [-a] [-d /dev/can0/tx0] [-n low_burst_count] [-u urgent_after]\n", argv[0]);
             return EXIT_FAILURE;
         }
+    }
+    if (urgent_after == 0u || urgent_after > low_burst) {
+        urgent_after = low_burst;
     }
 
     int fd = open(dev_path, O_RDWR);
@@ -157,11 +186,17 @@ int main(int argc, char *argv[])
 
     int rc = 0;
     if (paired_all) {
-        rc |= run_phase(fd, "FIFO", 0u, low_burst);
-        rc |= run_phase(fd, "PRIO", 1u, low_burst);
-        rc |= run_phase(fd, "PRIO_ABORT", 2u, low_burst);
+        rc |= run_phase(fd, "FIFO", 0u, low_burst, urgent_after);
+        rc |= run_phase(fd, "PRIO", 1u, low_burst, urgent_after);
+        rc |= run_phase(fd, "PRIO_ABORT", 2u, low_burst, urgent_after);
+    } else if (race_only) {
+        /* One PRIO_ABORT phase with the urgent frame submitted while the first
+         * low-priority frame is still contending for the bus (fresh bg burst).
+         * Named separately so its counters stay distinguishable from the
+         * paired PRIO_ABORT phase. */
+        rc |= run_phase(fd, "ABORT_RACE", 2u, low_burst, urgent_after ? urgent_after : 1u);
     } else {
-        rc |= run_phase(fd, "ACTIVE", UINT32_MAX, low_burst);
+        rc |= run_phase(fd, "ACTIVE", UINT32_MAX, low_burst, urgent_after);
     }
 
     close(fd);

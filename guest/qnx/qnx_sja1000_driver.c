@@ -252,7 +252,6 @@ static int qnx_can_devctl(CANDEV *cdev, io_devctl_t *msg)
         if (g_ctx->verbosity > 0) {
             printf("{\"ev\":\"driver_stats\",\"policy\":%d,\"enqueued\":%u,\"tx\":%u,"
                    "\"abort_req\":%u,\"abort_ok\":%u,\"abort_late\":%u,\"arb_lost\":%u,\"wd_reset\":%u}\n",
-",
                    (int)g_ctx->core.policy, cstats.frames_enqueued, cstats.frames_transmitted,
                    cstats.abort_requests_issued, cstats.aborts_successful,
                    cstats.aborts_too_late, cstats.arbitration_losses, cstats.watchdog_resets);

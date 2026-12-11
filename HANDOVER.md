@@ -94,27 +94,30 @@ Per [Idea.md](file:///C:/Users/LOUJAN%20B/QNX/Idea.md), [ARCHITECTURE.md](file:/
 |---|---|---|---|
 | **Driver Core (L3)** | `driver/*.{h,c}`, `tests/driver/` | ✅ **12/12 PASS** (GCC C99 `-Werror -pedantic` + ASan/UBSan clean) | Frame pool 3, FIFO/Priority queue 3, TX core + abort state machine 6 |
 | **Standalone C Sim (L2/L3)** | `sim/*.{h,c}`, `tests/sim/` | ✅ **12/12 PASS** (GCC C99 `-Werror -pedantic` + ASan/UBSan clean) | 8 SJA1000/bus unit tests (incl. CRC-15 golden vectors + physical bit clock) + 4 E2E driver+sim integration tests |
-| **Python Host Pipeline (L0/L1)** | `refmodel/`, `host/`, `tests/host/` | ✅ **12/12 PASS** (`pytest`, `0.41s`) | Davis 2007 RTA, refmodel Cases A/B/C, oracle, SHA-256 determinism |
+| **Python Host Pipeline (L0/L1)** | `refmodel/`, `host/`, `tests/host/` | ✅ **27/27 PASS** (`pytest`, `16.11s`) | Davis 2007 RTA, refmodel Cases A/B/C, oracle, SHA-256 determinism, plus 15 presentation-layer tests (shared JS under Node, HTTP feed, offline report, API contract) |
 | **Patched QEMU 9.2.4** | `qemu-patches/`, `/opt/qemu` | ✅ **Built & Installed** (`/usr/local/bin/qemu-system-x86_64`) | Both legacy (`bitrate=0`) and timed (`bitrate>0`) verified |
 | **QNX 8.0 Guest Driver + IFS (L4)** | `guest/qnx/`, `guest/workload/`, `guest/qnx-can.build` | ✅ **Builds & Boots Cleanly** (`qcc` + `mkifs`, `7/7` TX per phase) | `CAN_DEVCTL_TX_FRAME_RAW`, `SET_PRIO`, `GET_STATS`, IRQ 11 verified |
-| **Live Demo & HTML Report** | `scripts/run_qemu_demo.py` | ✅ **Verified** (`demo-report.html`, `qemu-demo-bus.ndjson`) | Tested at `20000` bps (`bg-burst=6`), `500000` bps (`bg-burst=4`), and `0` bps; trace now includes per-register writes (364 timestamped events: meta row + 27 frames + 260 register writes + timing markers); `--display vnc` serves the guest framebuffer on `localhost:5901` |
+| **Live Demo & HTML Report** | `scripts/run_qemu_demo.py` | ✅ **Verified** (`demo-report.html`, `qemu-demo-bus.ndjson`) | Tested at `20000` bps (`bg-burst=6`), `500000` bps (`bg-burst=4`), and `0` bps; trace includes per-register writes, wire facts and abort outcomes (latest run: 491 timestamped events, 35 frames, including the `ABORT_RACE` clean-abort probe); `--display vnc` serves the guest framebuffer on `localhost:5901` |
 | **Trace Metrics & Visual Replay** | `sim/metrics.{h,c}`, `tests/sim/sim_demo.c`, `scripts/run_sim_view.py`, `scripts/can_scope.py` | ✅ **Verified** (instrument + `sim-timeline.html`, `sim-trace.ndjson`) | Latency/jitter/abort-ratio/priority-inversion metrics (ARCHITECTURE §3.2) + offline animated timeline + bit-accurate bus analyser fed by either the C model or the live QNX driver |
+| **Local Workbench & Offline Report** | `scripts/can_scope.py`, `scripts/build_report.py`, `scripts/ui_*.py`, `scripts/run_manifest.py`, `Makefile`, `tests/host/test_presentation.py` | ✅ **Verified** (live incremental feed, `file://` report in Edge, identical metric digest) | Workbench serves `/api/state`, `/api/trace?offset&run` (incremental, `409` on run change) and `/api/phases`; the report embeds the same artifacts and runs the same `Core.assemble` code. Recorded QEMU run: report and workbench derived the identical SHA-256 metric digest (`85b9a1d0…`), 364 events / 27 frames / 27 decoded wire matches. Per-run manifest (`build/*/run.json`) carries `run_id`, lifecycle, config and artifact SHA-256; phase sidecar pairing reported as PASS, and as NOT AVAILABLE when either side has no run id |
 | **Determinism Campaign (`L5`)** | `scripts/check_determinism.py` | ✅ **Replay mode byte-identical; cold boots sequence-stable** | `--mode replay`: bytes/sequence/order **PASS**, drift 0 ns (364 events). `--mode cold`: sequence + DUT wire order **PASS**, SHA-256 bytes **FAIL** (host-load drift) |
-| **Momentics Target IFS (`qconn`)** | `guest/qnx-can-momentics.build` *(uncommitted WIP)* | ⚠️ **IN PROGRESS** | QNX + CAN pass (`7/7`), but `io-sock` failed (`if_up: network stack down: Bad file descriptor`), so `:8000` did not accept `qconn` yet |
+| **Momentics Target IFS (`qconn`)** | `guest/qnx-can-momentics.build`, `scripts/run_momentics_target.py` | ✅ **qconn reachable on `127.0.0.1:8000`** | The IFS boots io-sock on VirtIO-Net, brings up `vtnet0` and runs `qconn`; the launcher boots it, probes the port and cleans up. Verified from both WSL and Windows (`Test-NetConnection`). Configuring the target inside the Momentics GUI remains manual |
 
 ---
 
 ## 4. Known Issues, Limitations & Active WIP
 
-1. **Momentics Remote Target Networking (`guest/qnx-can-momentics.build` — Uncommitted WIP):**
-   - `io-sock -m phy -m pci -d em` did not bring up `/dev/socket` or `em0` (`if_up: network stack down: Bad file descriptor`), causing `qconn` port `8000` connection test to time out.
-   - Line 33 of `guest/qnx-can-momentics.build` was just edited to add `slog2info` and `pidin -p io-sock` diagnostics, **not yet rebuilt/booted**.
-   - Note: `devs-vtnet_pci.so` (QNX's official QEMU NIC in `mkqnximage`) + `-device virtio-net-pci,netdev=net0` is also available in `C:\QNX\qnx800` as a cleaner alternative to `devs-em.so`.
+1. **Momentics Remote Target (`guest/qnx-can-momentics.build`):**
+   - Networking is now verified: `io-sock -d vtnet_pci` brings up `vtnet0`, and `qconn` accepts connections on `127.0.0.1:8000` from both WSL and Windows (`scripts/run_momentics_target.py --check` exits 0). QEMU must be started with `-netdev user,id=net0,hostfwd=tcp::8000-:8000 -device virtio-net-pci,netdev=net0`; the launcher does this.
+   - Remaining: create/configure the target inside the Momentics IDE (GUI step) and exercise debug/source attach.
+   - The committed driver source had a stray string fragment at `guest/qnx/qnx_sja1000_driver.c:255` that broke the QNX build; it is fixed and the Momentics IFS now rebuilds cleanly.
 2. **Optional RX Device Under `CANDEV_MODE_RAW_FRAME`:**
    - `dev-can-sja1000` logs `can_resmgr_create_device(RX) failed (errno=2: No such file or directory)` when `verbosity >= 2`. TX (`/dev/can0/tx0`) works normally; if RX reception in QNX is later required, inspect why `libcan`'s `secpol_resmgr_attach` rejected `/dev/can0/rx0` (or switch to `CANDEV_MODE_IO`).
 3. **QEMU Case A (`abort_ok`) & Case C (`arb_lost`) Timing Coverage:**
-   - Currently the paired QEMU run exercises **Case B (`abort_late = 1`)** because `can-bench-workload` submits `0x050` after the active frame crosses its arbitration window.
-   - Case A (`abort_ok`) and Case C (`arb_lost`) are implemented in `qemu-patches/0001-timed-can-bus-sja1000-abort.patch` and verified in `sim/` + `driver/` + `refmodel/`, but still need a dedicated QEMU contention timing test (e.g., longer `bg-burst` or `10 kbps` + `-icount` so `0x050` lands while a lower-priority frame is queued behind `bg` or inside `arb_end_ns`).
+   - **Case A is now covered live**: the `ABORT_RACE` probe submits `0x050` right after the first low-priority frame, while background contention still holds the bus. With `--icount-shift 7` it reproducibly reports `abort_req=1, abort_ok=1, abort_late=0` and the trace records `abort_clean_queued` (verified twice). Without a pinned shift the outcome is timing-dependent.
+   - The paired `PRIO_ABORT` phase exercises **Case B (`abort_late = 1`)** because `0x050` is submitted after the active frame crosses its arbitration window.
+   - **Case C (`arb_lost`) remains open**: it is implemented in `qemu-patches/0001-timed-can-bus-sja1000-abort.patch` and verified in `sim/` + `driver/` + `refmodel/`, but a live QEMU run has not captured an abort that loses arbitration. A sweep of six urgent-submission points (`-u 1..6`, fixed icount shift) produced `abort_clean_queued` every time: the background station always holds the bus ahead of the DUT, and the driver serialises submissions so `CMR.AT` arrives ~4.6 ms after the frame starts, past the ~0.75 ms arbitration window. Live Case C needs a driver-side asynchronous abort (or a bus-model change), not a tuning change.
+   - The `ABORT_RACE` probe runs first and consumes the one-shot background burst, so the paired phases afterwards run on a quieter bus. The paired comparison stays valid (it measures policy ordering), but its urgent latencies are not directly comparable with earlier background-contended runs.
 4. **Pending Governance / Contract Items:**
    - Review [docs/INTERFACES.md](file:///C:/Users/LOUJAN%20B/QNX/docs/INTERFACES.md) `[OPEN]` items (pool depth 32 vs 64, abort watchdog timeout, QEMU bus backend) and the ECC direction bit fix (`1=TX, 0=RX`) by both team members before merging `feature/qemu-simulation` into `main`.
    - Note `git` commits on `feature/qemu-simulation` touched `driver/can_tx_core.c` and `tests/driver/test_tx_core.c` for the `hw_frame_seq` tie-breaking bugfix — ensure Member 2 peer-reviews that diff prior to PR merge to `main`.
@@ -171,7 +174,11 @@ From **Windows PowerShell** in `C:\Users\LOUJAN B\QNX`:
    register pane (sim feed logs every register write, TXB included), the
    driver policy pane (real guest FIFO / PRIO / PRIO_ABORT results when fed by
    `--source qemu`), and a frames dock with payload bytes and click-to-zoom.
-   `--static` writes one self-contained capture to `build/instrument/can-scope.html`.
+   `--static` writes the standalone report to `build/report/can-report-<feed>.html`
+   (the same document `scripts/build_report.py` produces; open it with `file://`,
+   no server needed). `make demo|dashboard|report|sim|test` wraps these commands
+   where `make` is available (WSL/Linux/macOS); on Windows without make run the
+   printed Python command directly.
 
 3. **Watch the Standalone C Simulation Timeline (report view, no QNX boot):**
    ```powershell
@@ -184,6 +191,14 @@ From **Windows PowerShell** in `C:\Users\LOUJAN B\QNX`:
    python scripts/run_host_tests.py
    wsl -d Ubuntu -- bash -lc "cd '/mnt/c/Users/LOUJAN B/QNX' && make -C tests/driver test && make -C tests/sim test"
    ```
+
+   **Formal verdict for a QNX+QEMU capture** (replays the bus trace through
+   `host/oracle.py` + `host/verdict.py`):
+   ```powershell
+   python scripts/qemu_oracle.py
+   ```
+   Latest recorded run: replay **VALID** (28 DUT submissions), max DUT response
+   68.5 ms, urgent response 5.6 ms, 1 clean abort, verdict **PASS**.
 
 5. **Determinism Check (two independent cold boots):**
    ```powershell
@@ -199,14 +214,13 @@ From **Windows PowerShell** in `C:\Users\LOUJAN B\QNX`:
 
 ## 7. Prioritized Next Steps
 
-### P0 — Finish Momentics IDE Live Target Connection (`guest/qnx-can-momentics.build`)
-1. Rebuild and run `guest/qnx-can-momentics.build` to read the newly added `slog2info` and `pidin -p io-sock` diagnostics (`make -C guest momentics`).
-2. Switch `io-sock` to VirtIO-Net (`-d vtnet_pci` + `devs-vtnet_pci.so`, QEMU `-device virtio-net-pci,netdev=net0` + `ifconfig vtnet0 10.0.2.15/24 up`) if `devs-em.so` requires missing PHY/ACPI config.
-3. Verify `127.0.0.1:8000` returns the `qconn` banner from Windows, create `scripts/run_momentics_target.py`, and launch `C:\QNX\qnxmomenticside\qde.exe` connected to `127.0.0.1:8000` (**QNX System Information** perspective + `dev-can-sja1000` source debugging).
+### P0 — Connect Momentics to the Running Target (`scripts/run_momentics_target.py`)
+1. Start the target: `python scripts/run_momentics_target.py --open-ide` (rebuilds nothing; add `--rebuild` after guest changes).
+2. In Momentics, create a QNX target at `127.0.0.1:8000` (**QNX System Information** perspective) and verify `pidin`/`slog2info` over the connection.
+3. Attach to `dev-can-sja1000` for source-level debugging (the IFS already ships `pdebug`).
 
-### P1 — Trigger & Verify Case A Clean Abort (`abort_ok > 0`) in Live QNX+QEMU
-1. Add a QEMU campaign mode where `bg-burst` / `10 kbps` + `-icount` holds the bus occupied long enough for `0x050` to arrive while `0x400` is locked in `TXB` before winning arbitration, confirming `abort_ok >= 1` in live QNX output.
-2. Feed `build/qnx/qemu-demo-bus.ndjson` directly into [host/oracle.py](file:///C:/Users/LOUJAN%20B/QNX/host/oracle.py) and [host/verdict.py](file:///C:/Users/LOUJAN%20B/QNX/host/verdict.py) so QNX+QEMU runs produce formal `PASS`/`VIOLATION` verdicts alongside `refmodel/`.
+### P1 — Case C (`arb_lost`) in Live QNX+QEMU
+1. Case A is covered by the `ABORT_RACE` probe (`abort_ok=1`, `abort_clean_queued`, stable with `--icount-shift 7`). Remaining: make the abort request asynchronous (a second thread or non-blocking TX path in the driver) so `CMR.AT` can land inside the arbitration window; the six-point sweep showed the current serialised path is always past it.
 
 ### P2 — Determinism Campaign (`L5`) & Integration to `main`
 1. Close the remaining byte-level determinism gap: `scripts/check_determinism.py` already proves the event sequence and DUT wire order are stable under `-icount shift=7`, but trace bytes still differ by ~7 ms of timestamp drift. Pin or canonicalise timestamps (or find the residual non-deterministic path in the QEMU CAN model) before claiming G3.

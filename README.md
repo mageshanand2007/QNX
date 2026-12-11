@@ -46,10 +46,22 @@ QNX/
 │   └── reporter.py          # Offline CSV & standalone HTML report builder
 ├── scripts/
 │   ├── run_qemu_demo.py     # One-command live QNX 8.0 + Timed QEMU launcher & reporter
-│   ├── can_scope.py         # CAN bus analyser (sim C model or live QNX driver)
+│   ├── run_momentics_target.py # Boots the Momentics target (qconn on 127.0.0.1:8000)
+│   ├── qemu_oracle.py      # Replays a QNX+QEMU capture through the host oracle/verdict
+│   ├── can_scope.py         # Local workbench server (feed, run state, incremental trace)
+│   ├── build_report.py      # Standalone offline report from the same shared data layer
+│   ├── run_manifest.py      # Run identity, artifact digests, state & determinism helpers
+│   ├── scope_ui.py          # Aggregates the shared UI modules for both front ends
+│   ├── ui_tokens.py         # Light design system + print CSS
+│   ├── ui_core.py           # Shared data layer: ingest, reconstruct, derive, check
+│   ├── ui_analyser.py       # Logic-analyser canvas engine (identical in both views)
+│   ├── ui_sections.py       # Shared section renderers (workbench + report)
+│   ├── ui_report.py         # Numbered report sections (TOC, print-friendly)
+│   ├── ui_boot.py           # Workbench polling boot / report snapshot boot
 │   ├── run_sim_view.py      # Runs the C sim scenario and renders the HTML timeline
 │   ├── check_determinism.py # Cold-boot vs record/replay determinism checker
 │   └── run_host_tests.py    # Unified Python (+ optional C) test runner
+├── Makefile                 # demo / dashboard / report / sim / test shortcuts
 ├── tests/
 │   ├── driver/              # Portable C driver unit tests (mock SJA1000 HAL)
 │   ├── sim/                 # SJA1000 simulation & driver+sim E2E integration tests
@@ -78,7 +90,7 @@ python scripts/run_qemu_demo.py
 What happens automatically:
 - Boots **QNX Neutrino 8.0** (`build/qnx/qnx-can.ifs`) inside **patched QEMU 9.2.4** (`kvaser_pci` SJA1000 controller on `canbus0`, virtual bitrate `20000` bps, `bg-burst=6` background contention frames).
 - Starts `pci-server` (routing `B0:D4:F0` Pin A → **IRQ 11**) and `dev-can-sja1000` using QNX 8.0's pulse-based `can_resmgr_attach_intr()`.
-- Runs `can-bench-workload -a` across three back-to-back phases (`FIFO` → `PRIO` → `PRIO_ABORT`) sending 6 low-priority frames (`0x400`–`0x405`) plus 1 urgent frame (`0x050`).
+- Runs `can-bench-workload` in four phases: a dedicated `ABORT_RACE` probe first (urgent frame submitted while the first low-priority frame is still contending, targeting **Case A clean abort**), then the paired `FIFO` → `PRIO` → `PRIO_ABORT` phases sending 6 low-priority frames (`0x400`–`0x405`) plus 1 urgent frame (`0x050`) each (**Case B late abort** in `PRIO_ABORT`).
 - Streams the live serial console output, prints a side-by-side comparison table, and writes an offline HTML report and virtual-clock bus trace.
 
 Useful flags:
@@ -86,7 +98,8 @@ Useful flags:
 # Print only the final comparison table (hide raw QNX boot logs)
 python scripts/run_qemu_demo.py --quiet
 
-# Reproducible run: pin the instruction clock (stable ordering on any host)
+# Reproducible run: pin the instruction clock (stable ordering on any host,
+# and the ABORT_RACE probe reliably resolves as a clean abort: ok=1, late=0)
 python scripts/run_qemu_demo.py --quiet --icount-shift 7
 
 # Watch the guest screen: VNC server on localhost:5901
@@ -119,6 +132,11 @@ python scripts/can_scope.py --source sim
 
 # single self-contained capture, no local server (share/record this)
 python scripts/can_scope.py --source sim --static --no-open
+
+# or via the repo Makefile (WSL/Linux/macOS make; see `make help`)
+make demo        # record a fresh QNX + QEMU run
+make dashboard   # serve the workbench for that run
+make report      # standalone offline report from the newest trace
 ```
 The analyser is a logic-analyser style instrument, not a report: one shared
 time axis with
@@ -145,7 +163,14 @@ time axis with
 
 Drag to pan, wheel to zoom, `Fit`/`Frame` to reframe, `A`/`B` for time cursors.
 With `--live` the waveform grows as the guest transmits (the QEMU trace is
-line-buffered), so you watch the driver work on the wire.
+line-buffered), so you watch the driver work on the wire. The page fetches only
+the bytes it has not seen yet (`/api/trace?offset=N&run=<id>`), so a run in
+progress is appended, never re-read. Measured on the 2026-12-11 `e48dad` run:
+the trace appeared at 2 998 B / 34 lines, reached 30 549 B / 330 lines, then
+33 762 B / 364 lines, and the browser's own requests were `offset=0` (13 137 B)
+→ `offset=13137` (17 412 B) → `offset=30549` (3 213 B). When a new run replaces
+the file the server answers `409` with the new run id and the page restarts from
+zero, so bytes from two runs are never spliced together.
 
 > The QEMU feed's `can_scope.py --live` runs the same demo as §2, so you can
 > also keep the terminal output next to the instrument.
@@ -166,6 +191,34 @@ is written as NDJSON to `build/sim/sim-trace.ndjson`.
 > need the same ordering (`FIFO` → urgent last, `PRIO`/`PRIO_ABORT` → urgent
 > after `0x402`) on every run.
 
+### 2d. Standalone offline report (same data layer as the workbench)
+```powershell
+# newest trace on disk
+python scripts/build_report.py --source auto
+
+# a specific feed, or an explicit file
+python scripts/build_report.py --source qemu
+python scripts/build_report.py --source sim --out build/report/model.html --open
+```
+The report is one HTML file with no server, no CDN and no network access: the
+trace bytes, the guest phase report and the run manifest are embedded as a
+single JSON payload, and the same `Core`/`Render`/`Scope` JavaScript that drives
+the live workbench renders the document. Both front ends therefore call
+`Core.assemble(trace, phases, manifest, state)` on the same bytes — a metric in
+the report cannot disagree with the workbench. Verified on the recorded QEMU
+run: both sides produced the identical SHA-256 digest over the derived metrics
+(`85b9a1d0…`), the same 364 events / 27 frames / 27 decoded wire matches, and
+the same guest latencies. The report also renders from `file://` in Edge with no
+console errors; print CSS turns it into a paginated PDF via the Print button.
+
+Run identity is recorded per execution in `build/qnx/run.json` (and
+`build/sim/run.json` for the C model): `run_id`, lifecycle status, configuration,
+artifact sizes and SHA-256, and the command that produced them. The phase
+sidecar carries the same `run_id`. If the trace on disk no longer matches the
+manifest digest the workbench says so (`Digest match FAIL`, `stale`), and if
+either side lacks a run id the pairing check reports `NOT AVAILABLE` rather
+than implying the numbers belong to the displayed trace.
+
 ### 3. View the HTML Report & Virtual-Clock Bus Trace
 ```powershell
 start build\qnx\demo-report.html
@@ -184,6 +237,16 @@ Inside QNX `#`, try:
 - `can-bench-workload -a -d /dev/can0/tx0 -n 6` — re-run the 3-policy CAN benchmark
 
 Exit QEMU with **`Ctrl+A`** followed by **`X`**.
+
+### 5. (Optional) QNX Momentics Target (`qconn` on `127.0.0.1:8000`)
+```powershell
+python scripts/run_momentics_target.py --open-ide   # boot target + launch Momentics
+python scripts/run_momentics_target.py --check      # boot, probe :8000, shut down
+```
+The guest image `guest/qnx-can-momentics.build` starts `io-sock` on VirtIO-Net,
+brings up `vtnet0` and runs `qconn`; QEMU forwards host port 8000 into the guest,
+so the IDE connects to `127.0.0.1:8000`. Verified reachable from both WSL and
+Windows. Stop the target with **Ctrl+C**. Add `--rebuild` after guest changes.
 
 ---
 

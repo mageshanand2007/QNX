@@ -28,8 +28,9 @@ def ensure_ifs(rebuild: bool = False) -> Path:
     if ifs.exists() and not rebuild:
         return ifs
     print("[MOMENTICS] Building QNX 8.0 driver, workload, and Momentics IFS...")
-    cmd = f'call C:\\\\QNX\\\\qnx800\\\\qnxsdp-env.bat >nul && make -C "{ROOT / "guest"}" momentics'
-    res = subprocess.run(["cmd", "/c", cmd], check=False)
+    # Run make from inside guest/: a quoted path with a space is mangled by `cmd /c`.
+    cmd = 'call C:\\QNX\\qnx800\\qnxsdp-env.bat >nul && make momentics'
+    res = subprocess.run(["cmd", "/c", cmd], check=False, cwd=str(ROOT / "guest"))
     if res.returncode != 0 or not ifs.exists():
         raise SystemExit(f"[ERROR] Failed to build {ifs} (exit={res.returncode})")
     return ifs
@@ -48,6 +49,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=60, help="Max boot wait seconds (default: 60)")
     parser.add_argument("--rebuild", action="store_true", help="Rebuild Momentics IFS before booting")
     parser.add_argument("--no-test", action="store_true", help="Do not probe port 8000")
+    parser.add_argument("--check", action="store_true",
+                        help="Boot, verify :8000, shut down and exit (for CI/verification)")
     args = parser.parse_args()
 
     ensure_ifs(rebuild=args.rebuild)
@@ -56,7 +59,7 @@ def main() -> int:
     qemu_cmd = (
         f"cd '{wsl_root}' && "
         f"qemu-system-x86_64 -machine pc -cpu max -m 512M -smp 1 "
-        f"-nographic -no-reboot "
+        f"-nographic -no-reboot -name momentics-target "
         f"-object can-bus,id=canbus0 "
         f"-device kvaser_pci,canbus=canbus0 "
         f"-kernel {ifs_rel} "
@@ -103,18 +106,28 @@ def main() -> int:
             print("[MOMENTICS] WARNING: port 8000 not reachable. Check /tmp/mom*.log in WSL.", file=sys.stderr)
 
     print("[MOMENTICS] QEMU running. Press Ctrl+C to stop.")
+    if args.check:
+        print("[MOMENTICS] --check: target verified, shutting down.")
+        stop_target(proc)
+        return 0 if ready else 1
     try:
         proc.wait()
     except KeyboardInterrupt:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+        stop_target(proc)
     return 0 if ready else 1
+
+
+def stop_target(proc: subprocess.Popen) -> None:
+    """Stop the guest QEMU we started, then the wsl.exe wrapper."""
+    subprocess.run(["wsl", "-d", "Ubuntu", "--", "bash", "-lc",
+                    "pkill -f 'name momentics-target' || true"], check=False)
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-EOF

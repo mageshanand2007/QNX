@@ -31,6 +31,7 @@
     waitfor /dev/can0/tx0 3
 
     display_msg "Running paired QNX CAN policy benchmark (FIFO -> PRIO -> PRIO+ABORT)..."
+    can-bench-workload -r -d /dev/can0/tx0 -n 6
     can-bench-workload -a -d /dev/can0/tx0 -n 6
 
     display_msg "=== QNX_CAN_BENCH_DONE ==="

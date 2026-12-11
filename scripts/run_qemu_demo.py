@@ -9,9 +9,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import run_manifest as rm  # noqa: E402
 
 
 def to_wsl_path(win_path: Path) -> str:
@@ -26,11 +31,10 @@ def ensure_ifs(rebuild: bool = False) -> Path:
     if ifs.exists() and not rebuild:
         return ifs
     print("[DEMO] Building QNX 8.0 driver, workload, and multiboot IFS...")
-    cmd = (
-        f'call C:\\QNX\\qnx800\\qnxsdp-env.bat >nul && '
-        f'make -C "{ROOT / "guest"}" ifs'
-    )
-    res = subprocess.run(["cmd", "/c", cmd], check=False)
+    # Run make from inside guest/: passing a quoted path with a space through
+    # `cmd /c` loses its quoting and breaks make.
+    cmd = 'call C:\\QNX\\qnx800\\qnxsdp-env.bat >nul && make ifs'
+    res = subprocess.run(["cmd", "/c", cmd], check=False, cwd=str(ROOT / "guest"))
     if res.returncode != 0 or not ifs.exists():
         raise SystemExit(f"[ERROR] Failed to build {ifs} (exit={res.returncode})")
     return ifs
@@ -73,7 +77,13 @@ def check_display_backend(display: str) -> None:
 
 def run_live_qemu(bitrate: int, bg_burst: int, timeout_s: int, stream: bool,
                record: str = "", replay: str = "", display: str = "none",
-               icount_shift: str = "auto") -> List[str]:
+               icount_shift: str = "auto") -> Tuple[List[str], bool]:
+    """Boot the guest and collect its serial console.
+
+    Returns ``(lines, saw_done)``. ``saw_done`` is False when the harness hit
+    its deadline or QEMU exited early, which the caller records in the run
+    manifest instead of assuming a clean run.
+    """
     wsl_root = to_wsl_path(ROOT)
     trace_rel = "build/qnx/qemu-demo-bus.ndjson"
     rr = ""
@@ -113,6 +123,7 @@ def run_live_qemu(bitrate: int, bg_burst: int, timeout_s: int, stream: bool,
     )
 
     lines: List[str] = []
+    saw_done = False
     deadline = time.monotonic() + timeout_s
     assert proc.stdout is not None
     try:
@@ -122,6 +133,7 @@ def run_live_qemu(bitrate: int, bg_burst: int, timeout_s: int, stream: bool,
             if stream:
                 print(clean, flush=True)
             if "=== QNX_CAN_BENCH_DONE ===" in clean:
+                saw_done = True
                 break
             if time.monotonic() > deadline:
                 print("[WARN] Timed out waiting for QNX_CAN_BENCH_DONE", file=sys.stderr)
@@ -133,7 +145,7 @@ def run_live_qemu(bitrate: int, bg_burst: int, timeout_s: int, stream: bool,
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=3)
-    return lines
+    return lines, saw_done
 
 
 def parse_results(lines: List[str]) -> Dict[str, Any]:
@@ -154,7 +166,10 @@ def parse_results(lines: List[str]) -> Dict[str, Any]:
         ev = obj.get("ev")
         ph = obj.get("policy", current_phase)
         if isinstance(ph, int):
-            ph = {0: "FIFO", 1: "PRIO", 2: "PRIO_ABORT"}.get(ph, current_phase)
+            # The C driver_stats line prints the policy as a number. Trust the
+            # explicit phase marker when there is one (ABORT_RACE also uses 2).
+            named = {0: "FIFO", 1: "PRIO", 2: "PRIO_ABORT"}.get(ph)
+            ph = current_phase if current_phase != "ACTIVE" else (named or current_phase)
         phases.setdefault(ph, {"tx_order": [], "urgent_lat_us": None})
         if ev == "tx_done":
             cid = obj.get("id")
@@ -170,7 +185,7 @@ def parse_results(lines: List[str]) -> Dict[str, Any]:
 
 def write_html_report(phases: Dict[str, Any], bus_trace_path: Path, out_html: Path) -> None:
     rows = []
-    for name in ["FIFO", "PRIO", "PRIO_ABORT"]:
+    for name in ["ABORT_RACE", "FIFO", "PRIO", "PRIO_ABORT"]:
         if name not in phases:
             continue
         p = phases[name]
@@ -227,7 +242,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run live QNX 8.0 + Timed QEMU CAN simulation.")
     parser.add_argument("--bitrate", type=int, default=20000, help="Virtual CAN bus bitrate in bps (default: 20000)")
     parser.add_argument("--bg-burst", type=int, default=6, help="Background contention frames (default: 6)")
-    parser.add_argument("--timeout", type=int, default=25, help="Max wait seconds (default: 25)")
+    parser.add_argument("--timeout", type=int, default=90,
+                        help="Max wait seconds for the guest benchmark (default: 90; the "
+                             "guest needs ~20 s to boot)")
     parser.add_argument("--rebuild", action="store_true", help="Rebuild QNX IFS before booting")
     parser.add_argument("--quiet", action="store_true", help="Suppress raw QEMU serial boot log")
     parser.add_argument("--record", default="", help="QEMU replay record file (WSL path) for deterministic capture")
@@ -245,15 +262,58 @@ def main() -> int:
 
     check_display_backend(args.display)
     ensure_ifs(rebuild=args.rebuild)
+
+    # ---- run identity ---------------------------------------------------
+    # Record the run *before* booting so the workbench can show a lifecycle
+    # state, and remove the previous run's artifacts so a crash can never be
+    # paired with bytes from an older run.
+    started_at = rm.utc_now()
+    started = time.monotonic()
+    run_id = rm.new_run_id("qemu")
+    command = [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:]
+    manifest = rm.base_manifest(
+        "qemu", run_id=run_id, status="running", lifecycle="booting",
+        command=command,
+        config={
+            "bitrate_bps": args.bitrate,
+            "bg_burst": args.bg_burst,
+            "timeout_s": args.timeout,
+            "display": args.display,
+            "icount_shift": args.icount_shift,
+            "record": args.record or None,
+            "replay": args.replay or None,
+            "controller": "QEMU kvaser_pci (SJA1000 PeliCAN)",
+            "bus": "timed virtual CAN bus",
+            "guest": "QNX Neutrino 8.0 x86_64",
+            "deterministic": args.icount_shift != "auto",
+        },
+    )
+    manifest_path = ROOT / rm.MANIFEST_PATHS["qemu"]
+    rm.write_manifest(manifest_path, manifest)
+    for rel in (rm.TRACE_PATHS["qemu"], rm.PHASE_PATHS["qemu"]):
+        try:
+            (ROOT / rel).unlink()
+        except OSError:
+            pass
+
     print(f"[DEMO] Booting QNX 8.0 on QEMU (bitrate={args.bitrate} bps, bg-burst={args.bg_burst})...")
+    print(f"[DEMO] run id: {run_id}")
     if args.display == "vnc":
         print("[DEMO] VNC server on localhost:5901 - connect with any VNC viewer "
               "(monitor stays in this terminal; Ctrl+A then X to quit).")
     elif args.display in ("gtk", "sdl"):
         print(f"[DEMO] Opening a QEMU {args.display} window (requires WSLg or a local X display).")
-    lines = run_live_qemu(args.bitrate, args.bg_burst, args.timeout, stream=not args.quiet,
-                          record=args.record, replay=args.replay, display=args.display,
-                          icount_shift=args.icount_shift)
+    try:
+        lines, saw_done = run_live_qemu(
+            args.bitrate, args.bg_burst, args.timeout, stream=not args.quiet,
+            record=args.record, replay=args.replay, display=args.display,
+            icount_shift=args.icount_shift)
+    except BaseException as exc:  # noqa: BLE001 - the manifest must record any failure
+        rm.fail_manifest(manifest, f"{type(exc).__name__}: {exc}",
+                         duration_s=time.monotonic() - started)
+        rm.write_manifest(manifest_path, manifest)
+        raise
+
     if args.save_console:
         console_path = ROOT / "build" / "qnx" / "demo-console.log"
         console_path.write_text("\n".join(lines), encoding="utf-8", errors="replace")
@@ -263,7 +323,7 @@ def main() -> int:
     print("\n=== QNX 8.0 Paired CAN Policy Comparison ===")
     print(f"{'Policy':<12} {'TX':<7} {'Urgent(0x050)':<15} {'CMR.AT Aborts':<22} {'TX Order'}")
     print("-" * 88)
-    for name in ["FIFO", "PRIO", "PRIO_ABORT"]:
+    for name in ["ABORT_RACE", "FIFO", "PRIO", "PRIO_ABORT"]:
         if name not in phases:
             continue
         p = phases[name]
@@ -277,17 +337,48 @@ def main() -> int:
         print(f"{name:<12} {tx_str:<7} {ulat_str:<15} {ab_str:<22} {order_str}")
 
     report_path = ROOT / "build" / "qnx" / "demo-report.html"
-    write_html_report(phases, ROOT / "build" / "qnx" / "qemu-demo-bus.ndjson", report_path)
-    # Sidecar so the bus analyser can show the real driver policy results
-    # (FIFO / PRIO / PRIO_ABORT) next to the wire, without inventing timestamps.
-    phases_path = ROOT / "build" / "qnx" / "qemu-demo-phases.json"
+    write_html_report(phases, ROOT / rm.TRACE_PATHS["qemu"], report_path)
+
+    # Sidecar so the workbench can show the guest's own policy results next to
+    # the wire. It carries the run id, which is how the UI proves the phase
+    # numbers belong to the trace being displayed.
+    phases_path = ROOT / rm.PHASE_PATHS["qemu"]
+    phases_path.parent.mkdir(parents=True, exist_ok=True)
     phases_path.write_text(
-        json.dumps({"bitrate": args.bitrate, "phases": phases}, indent=2),
+        json.dumps({"run_id": run_id, "bitrate": args.bitrate, "phases": phases}, indent=2),
         encoding="utf-8",
     )
+
+    trace_path = ROOT / rm.TRACE_PATHS["qemu"]
+    trace_bytes = trace_path.stat().st_size if trace_path.exists() else 0
+    notes: List[str] = []
+    if not saw_done:
+        notes.append("the harness stopped before QNX_CAN_BENCH_DONE was printed")
+    if trace_bytes == 0:
+        rm.fail_manifest(
+            manifest,
+            "the virtual CAN bus produced no trace events; the guest did not transmit",
+            duration_s=time.monotonic() - started)
+        rm.write_manifest(manifest_path, manifest)
+        print(f"\n[DEMO] FAILED: no bus trace events. Manifest: {manifest_path}",
+              file=sys.stderr)
+        return 1
+    if not phases:
+        rm.fail_manifest(manifest, "the guest console produced no driver phase records",
+                         duration_s=time.monotonic() - started)
+        rm.write_manifest(manifest_path, manifest)
+        print(f"\n[DEMO] FAILED: no guest phase records. Manifest: {manifest_path}",
+              file=sys.stderr)
+        return 1
+
+    rm.complete_manifest(ROOT, manifest, "qemu",
+                         duration_s=time.monotonic() - started, notes=notes)
+    rm.write_manifest(manifest_path, manifest)
+
     print(f"\n[DEMO] HTML report saved to: {report_path}")
     print(f"[DEMO] Driver phase data: {phases_path}")
-    print(f"[DEMO] Virtual-clock CAN bus trace: {ROOT / 'build' / 'qnx' / 'qemu-demo-bus.ndjson'}")
+    print(f"[DEMO] Virtual-clock CAN bus trace: {trace_path}")
+    print(f"[DEMO] Run manifest: {manifest_path} ({manifest['status']})")
     return 0
 
 

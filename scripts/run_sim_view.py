@@ -19,11 +19,18 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List
 
 ROOT = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import run_manifest as rm  # noqa: E402
+
 TRACE_PATH = ROOT / "build" / "sim" / "sim-trace.ndjson"
 HTML_PATH = ROOT / "build" / "sim" / "sim-timeline.html"
 
@@ -539,9 +546,18 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.trace is None:
+        started_at = rm.utc_now()
+        started = time.monotonic()
         stdout = build_and_run_trace()
+        duration = time.monotonic() - started
         if not args.quiet and stdout.strip():
             print(stdout.rstrip())
+        manifest = rm.write_sim_manifest(
+            ROOT, TRACE_PATH, started_at, duration,
+            command=["make", "-C", "tests/sim", "sim_demo"],
+            error=None if TRACE_PATH.exists() else "trace file was not produced")
+        print(f"[VIEW] Run manifest   : {ROOT / rm.MANIFEST_PATHS['sim']} "
+              f"({manifest['run_id']})")
     trace = load_trace(args.trace if args.trace else TRACE_PATH)
     path = write_html(trace)
     print_summary(trace)
