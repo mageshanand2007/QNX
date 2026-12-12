@@ -1057,6 +1057,97 @@ static void test_watchdog_edge_cases(void)
     printf("  -> PASS\n");
 }
 
+/* ========================================================================= */
+/* Test: PRIO+ABORT Mixed Standard/Extended/RTR & Equal-Priority FIFO Order  */
+/* ========================================================================= */
+static void test_tx_policy_prio_abort_mixed_frames(void)
+{
+    printf("[TEST] TX Core PRIO+ABORT mixed-frame arbitration preemption...\n");
+    mock_sja1000_t mock;
+    mock_sja1000_init(&mock);
+
+    can_tx_core_t core;
+    assert(can_tx_core_init(&core, mock_sja1000_get_hal(&mock), CAN_TX_POLICY_PRIO_ABORT,
+                            g_core_pool_mem, sizeof(g_core_pool_mem)) == CAN_STATUS_OK);
+
+    /* 1. Standard Data 0x200 preempted by Extended Data 0x00040000 (base ID 0x001 < 0x200) */
+    can_frame_t std_200     = { .can_id = 0x200u,      .can_dlc = 1, .data = {0x10}, .flags = 0 };
+    can_frame_t ext_base001 = { .can_id = 0x00040000u, .can_dlc = 1, .data = {0x20}, .flags = CAN_FLAG_EXTENDED };
+
+    assert(can_tx_enqueue(&core, &std_200) == CAN_STATUS_OK);
+    assert(can_tx_enqueue(&core, &ext_base001) == CAN_STATUS_OK);
+    assert(core.state == CAN_TX_STATE_ABORT_PENDING);
+    assert(mock.at_count == 1u);
+
+    mock_sja1000_trigger_abort_clean(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x00040000u);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x200u);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(core.state == CAN_TX_STATE_IDLE);
+
+    /* 2. Standard RTR 0x100 preempted by Standard Data 0x100 (RTR=0 < RTR=1) */
+    can_frame_t std_100_rtr  = { .can_id = 0x100u, .can_dlc = 0, .data = {0},    .flags = CAN_FLAG_RTR };
+    can_frame_t std_100_data = { .can_id = 0x100u, .can_dlc = 1, .data = {0x30}, .flags = 0 };
+
+    assert(can_tx_enqueue(&core, &std_100_rtr) == CAN_STATUS_OK);
+    assert(can_tx_enqueue(&core, &std_100_data) == CAN_STATUS_OK);
+    assert(core.state == CAN_TX_STATE_ABORT_PENDING);
+    assert(mock.at_count == 2u);
+
+    mock_sja1000_trigger_abort_clean(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x100u);
+    assert((mock.last_tx_frame.flags & CAN_FLAG_RTR) == 0u);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x100u);
+    assert((mock.last_tx_frame.flags & CAN_FLAG_RTR) != 0u);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(core.state == CAN_TX_STATE_IDLE);
+
+    /* 3. Extended Data 0x04000000 (base ID 0x100) vs equal Ext Data (no abort) & Std Data 0x100 (abort) */
+    can_frame_t ext_base100_a = { .can_id = 0x04000000u, .can_dlc = 1, .data = {0xA1}, .flags = CAN_FLAG_EXTENDED };
+    can_frame_t ext_base100_b = { .can_id = 0x04000000u, .can_dlc = 1, .data = {0xB2}, .flags = CAN_FLAG_EXTENDED };
+
+    assert(can_tx_enqueue(&core, &ext_base100_a) == CAN_STATUS_OK);
+    assert(can_tx_enqueue(&core, &ext_base100_b) == CAN_STATUS_OK);
+    /* Equal priority must NOT trigger CMR.AT */
+    assert(core.state == CAN_TX_STATE_TRANSMITTING);
+    assert(mock.at_count == 2u);
+
+    /* Standard Data 0x100 (same base ID, RTR=0 < SRR=1) must preempt ext_base100_a */
+    assert(can_tx_enqueue(&core, &std_100_data) == CAN_STATUS_OK);
+    assert(core.state == CAN_TX_STATE_ABORT_PENDING);
+    assert(mock.at_count == 3u);
+
+    mock_sja1000_trigger_abort_clean(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x100u && (mock.last_tx_frame.flags & CAN_FLAG_EXTENDED) == 0u);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x04000000u && mock.last_tx_frame.data[0] == 0xA1u);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(mock.last_tx_frame.can_id == 0x04000000u && mock.last_tx_frame.data[0] == 0xB2u);
+
+    mock_sja1000_trigger_tx_complete(&mock);
+    can_tx_irq_handler(&core);
+    assert(core.state == CAN_TX_STATE_IDLE);
+
+    printf("  -> PASS\n");
+}
+
 int main(void)
 {
     printf("=== Starting CAN TX Core Unit Tests ===\n");
@@ -1077,6 +1168,7 @@ int main(void)
     test_tx_core_init_and_api_boundary_guards();
     test_tx_policy_prio_abort_case_c_extended();
     test_watchdog_edge_cases();
+    test_tx_policy_prio_abort_mixed_frames();
     printf("=== All CAN TX Core Unit Tests PASSED ===\n");
     return 0;
 }

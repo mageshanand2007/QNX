@@ -178,12 +178,71 @@ static void test_prio_queue_tie_breaking(void)
     printf("  -> PASS\n");
 }
 
+static void test_prio_queue_mixed_frame_arbitration(void)
+{
+    printf("[TEST] Priority queue ISO 11898-1 mixed-frame arbitration...\n");
+    can_prio_queue_t q;
+    can_prio_node_t node_buffer[12];
+    assert(can_prio_init(&q, node_buffer, 12u) == CAN_STATUS_OK);
+
+    /* Construct mixed Standard/Extended and Data/RTR frames */
+    can_frame_t ext_base001    = { .can_id = 0x00040000u, .can_dlc = 1, .data = {1}, .flags = CAN_FLAG_EXTENDED };
+    can_frame_t std_200        = { .can_id = 0x200u,      .can_dlc = 1, .data = {2}, .flags = 0 };
+    can_frame_t std_100_data   = { .can_id = 0x100u,      .can_dlc = 1, .data = {3}, .flags = 0 };
+    can_frame_t std_100_rtr_a  = { .can_id = 0x100u,      .can_dlc = 0, .data = {4}, .flags = CAN_FLAG_RTR };
+    can_frame_t std_100_rtr_b  = { .can_id = 0x100u,      .can_dlc = 0, .data = {5}, .flags = CAN_FLAG_RTR };
+    can_frame_t ext_base100    = { .can_id = 0x04000000u, .can_dlc = 1, .data = {6}, .flags = CAN_FLAG_EXTENDED };
+    can_frame_t ext_100_data_a = { .can_id = 0x04000001u, .can_dlc = 1, .data = {7}, .flags = CAN_FLAG_EXTENDED };
+    can_frame_t ext_100_data_b = { .can_id = 0x04000001u, .can_dlc = 1, .data = {8}, .flags = CAN_FLAG_EXTENDED };
+    can_frame_t ext_100_rtr    = { .can_id = 0x04000001u, .can_dlc = 0, .data = {9}, .flags = CAN_FLAG_EXTENDED | CAN_FLAG_RTR };
+
+    /* Comparator invariants */
+    assert(can_frame_prio_cmp(&ext_base001, &std_200) < 0);
+    assert(can_frame_prio_cmp(&std_100_data, &std_100_rtr_a) < 0);
+    assert(can_frame_prio_cmp(&std_100_data, &ext_base100) < 0);
+    assert(can_frame_prio_cmp(&std_100_rtr_a, &ext_base100) < 0);
+    assert(can_frame_prio_cmp(&ext_100_data_a, &ext_100_rtr) < 0);
+    assert(can_frame_prio_cmp(&std_100_rtr_a, &std_100_rtr_b) == 0);
+    assert(can_frame_prio_cmp(&ext_100_data_a, &ext_100_data_b) == 0);
+
+    can_frame_t max_ext_rtr = { .can_id = 0x1FFFFFFFu, .can_dlc = 0, .data = {0}, .flags = CAN_FLAG_EXTENDED | CAN_FLAG_RTR };
+    assert(can_frame_prio_cmp(&max_ext_rtr, NULL) < 0);
+    assert(can_frame_prio_cmp(NULL, &max_ext_rtr) > 0);
+    assert(can_frame_prio_cmp(NULL, NULL) == 0);
+
+    /* Push in scrambled order while preserving FIFO pairs (rtr_a before rtr_b, data_a before data_b) */
+    assert(can_prio_push(&q, &std_200) == CAN_STATUS_OK);
+    assert(can_prio_push(&q, &ext_100_rtr) == CAN_STATUS_OK);
+    assert(can_prio_push(&q, &std_100_rtr_a) == CAN_STATUS_OK);
+    assert(can_prio_push(&q, &ext_100_data_a) == CAN_STATUS_OK);
+    assert(can_prio_push(&q, &ext_base100) == CAN_STATUS_OK);
+    assert(can_prio_push(&q, &std_100_data) == CAN_STATUS_OK);
+    assert(can_prio_push(&q, &ext_base001) == CAN_STATUS_OK);
+    assert(can_prio_push(&q, &std_100_rtr_b) == CAN_STATUS_OK);
+    assert(can_prio_push(&q, &ext_100_data_b) == CAN_STATUS_OK);
+
+    /* Expected ISO 11898-1 wire priority + FIFO tie-breaking order */
+    assert(can_prio_pop(&q) == &ext_base001);
+    assert(can_prio_pop(&q) == &std_100_data);
+    assert(can_prio_pop(&q) == &std_100_rtr_a);
+    assert(can_prio_pop(&q) == &std_100_rtr_b);
+    assert(can_prio_pop(&q) == &ext_base100);
+    assert(can_prio_pop(&q) == &ext_100_data_a);
+    assert(can_prio_pop(&q) == &ext_100_data_b);
+    assert(can_prio_pop(&q) == &ext_100_rtr);
+    assert(can_prio_pop(&q) == &std_200);
+    assert(can_prio_is_empty(&q) == true);
+
+    printf("  -> PASS\n");
+}
+
 int main(void)
 {
     printf("=== Starting Queue Unit Tests ===\n");
     test_fifo_basic_and_invariants();
     test_prio_queue_sorting();
     test_prio_queue_tie_breaking();
+    test_prio_queue_mixed_frame_arbitration();
     printf("=== All Queue Unit Tests PASSED ===\n");
     return 0;
 }

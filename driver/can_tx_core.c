@@ -216,8 +216,8 @@ can_status_t can_tx_enqueue(can_tx_core_t *core, const can_frame_t *frame)
     /* Preemptive Abort Evaluation */
     if (core->policy == CAN_TX_POLICY_PRIO_ABORT) {
         if (core->state == CAN_TX_STATE_TRANSMITTING && core->hw_frame != NULL) {
-            /* Lower numerical CAN ID denotes strictly higher bus priority */
-            if (slot->can_id < core->hw_frame->can_id) {
+            /* Lower ISO 11898-1 arbitration key denotes strictly higher bus priority */
+            if (can_frame_prio_cmp(slot, core->hw_frame) < 0) {
                 core->hal.write_reg(core->hal.user_ctx, SJA1000_REG_CMR, SJA1000_CMR_AT);
                 core->stats.abort_requests_issued++;
                 core->state = CAN_TX_STATE_ABORT_PENDING;

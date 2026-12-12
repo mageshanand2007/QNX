@@ -84,8 +84,9 @@ typedef struct can_prio_node {
 
 /**
  * @brief Deterministic binary min-heap priority queue.
- * Orders frames by CAN ID (lowest numerical ID = highest priority).
- * Resolves identical CAN ID collisions by FIFO arrival sequence.
+ * Orders frames by ISO 11898-1 arbitration priority via can_frame_prio_cmp()
+ * (Standard Data > Standard RTR > Extended of equal base ID, ascending ID wins).
+ * Resolves identical arbitration keys by FIFO arrival sequence.
  */
 typedef struct can_prio_queue {
     can_prio_node_t *nodes;
@@ -93,6 +94,19 @@ typedef struct can_prio_queue {
     size_t           count;
     uint64_t         next_seq;
 } can_prio_queue_t;
+
+/**
+ * @brief Compute 32-bit ISO 11898-1 arbitration key (lower = higher bus priority).
+ * Layout: [31:21] 11-bit base ID, [20] RTR/SRR, [19] IDE, [18:1] 18-bit ext ID, [0] ext RTR.
+ */
+uint32_t can_frame_arb_key(const can_frame_t *frame);
+
+/**
+ * @brief Compare arbitration priority of two CAN frames per ISO 11898-1.
+ * A NULL frame is ordered below every real frame, so it never preempts.
+ * @return -1 if a has higher priority than b, +1 if lower, 0 if equal.
+ */
+int can_frame_prio_cmp(const can_frame_t *a, const can_frame_t *b);
 
 /**
  * @brief Initialize a priority queue with a caller-provided node array.
@@ -120,14 +134,14 @@ can_status_t can_prio_push_with_seq(can_prio_queue_t *q,
                                     uint64_t         seq);
 
 /**
- * @brief Pop the highest priority frame (lowest CAN ID) from the queue (bounded O(log N)).
+ * @brief Pop the highest ISO 11898-1 arbitration priority frame from the queue (bounded O(log N)).
  * Also optionally outputs the frame's sequence number if out_seq != NULL.
  * @return Pointer to can_frame_t, or NULL if queue is empty.
  */
 can_frame_t *can_prio_pop_with_seq(can_prio_queue_t *q, uint64_t *out_seq);
 
 /**
- * @brief Pop the highest priority frame (lowest CAN ID) from the queue.
+ * @brief Pop the highest ISO 11898-1 arbitration priority frame from the queue.
  * @return Pointer to can_frame_t, or NULL if queue is empty.
  */
 can_frame_t *can_prio_pop(can_prio_queue_t *q);
