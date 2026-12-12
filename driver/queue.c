@@ -90,13 +90,62 @@ bool can_fifo_is_full(const can_fifo_queue_t *q)
 /* Priority Queue Implementation (Binary Min-Heap)                           */
 /* ========================================================================= */
 
+uint32_t can_frame_arb_key(const can_frame_t *frame)
+{
+    if (frame == NULL) {
+        return UINT32_MAX;
+    }
+
+    bool eff = (frame->flags & CAN_FLAG_EXTENDED) != 0u;
+    bool rtr = (frame->flags & CAN_FLAG_RTR) != 0u;
+    uint32_t id = frame->can_id & (eff ? 0x1FFFFFFFu : 0x7FFu);
+    uint32_t base_id = eff ? ((id >> 18) & 0x7FFu) : id;
+    uint32_t key = (base_id << 21);
+
+    if (!eff) {
+        if (rtr) {
+            key |= (1u << 20);
+        }
+    } else {
+        uint32_t ext_id = id & 0x3FFFFu;
+        key |= (1u << 20) | (1u << 19) | (ext_id << 1) | (rtr ? 1u : 0u);
+    }
+
+    return key;
+}
+
+int can_frame_prio_cmp(const can_frame_t *a, const can_frame_t *b)
+{
+    if (a == b) {
+        return 0;
+    }
+    if (a == NULL) {
+        return 1;
+    }
+    if (b == NULL) {
+        return -1;
+    }
+
+    uint32_t ka = can_frame_arb_key(a);
+    uint32_t kb = can_frame_arb_key(b);
+
+    if (ka < kb) {
+        return -1;
+    }
+    if (ka > kb) {
+        return 1;
+    }
+    return 0;
+}
+
 static inline bool is_higher_priority(const can_prio_node_t *a, const can_prio_node_t *b)
 {
-    if (a->frame->can_id < b->frame->can_id) {
+    int cmp = can_frame_prio_cmp(a->frame, b->frame);
+    if (cmp < 0) {
         return true;
     }
-    if (a->frame->can_id == b->frame->can_id) {
-        /* Preserves FIFO arrival sequence on equal CAN ID */
+    if (cmp == 0) {
+        /* Preserves FIFO arrival sequence on equal arbitration priority */
         return a->seq < b->seq;
     }
     return false;
