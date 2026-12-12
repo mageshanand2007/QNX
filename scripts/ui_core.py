@@ -168,7 +168,19 @@ var Core = (function () {
         ai.abortAt = num(r.t_ns);
         continue;
       }
-      if (ABORT_CLEAN[ev] || ev === "abort_late" || DONE[ev] || ev === "tx_error") {
+      if (ev === "abort_late") {
+        /* A late abort is not terminal: the frame has already won
+           arbitration and still transmits, so keep the entry open and let
+           the following tx_done merge into it (otherwise the completion
+           would appear as a second, zero-span frame). */
+        var dl = open[key];
+        if (!dl) { dl = frameEvent(r, num(r.t_ns)); frames.push(dl); }
+        dl.abortLate = true;
+        dl.abortAt = num(r.t_ns);
+        counts.abortsLate++;
+        continue;
+      }
+      if (ABORT_CLEAN[ev] || DONE[ev] || ev === "tx_error") {
         var d = open[key];
         if (!d) { d = frameEvent(r, num(r.t_ns)); frames.push(d); }
         d.t_end = num(r.t_ns);
@@ -178,7 +190,6 @@ var Core = (function () {
         if (isNum(r.ack)) d.ack = r.ack;
         delete open[key];
         if (ABORT_CLEAN[ev]) counts.abortsClean++;
-        if (ev === "abort_late") counts.abortsLate++;
       }
     }
 
@@ -556,8 +567,9 @@ var Core = (function () {
       var f = model.frames[i];
       /* A clean/late outcome is abort evidence even when the controller did
          not emit a separate abort_issued event. */
-      if (!f.abortIssued && String(f.outcome || "").indexOf("abort") !== 0) continue;
-      frames.push({ index: i, frame: f, resolution: f.outcome,
+      if (!f.abortIssued && !f.abortLate && String(f.outcome || "").indexOf("abort") !== 0) continue;
+      frames.push({ index: i, frame: f,
+                    resolution: f.abortLate ? "abort_late" : f.outcome,
                     atNs: isNum(f.abortAt) ? f.abortAt : (isNum(f.t_end) ? f.t_end : null) });
     }
     return {

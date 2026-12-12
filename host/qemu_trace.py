@@ -13,10 +13,30 @@ from refmodel.simulator import TraceEventType, TraceRecord
 
 
 def qemu_trace_to_canonical(qemu_ndjson: str) -> List[TraceRecord]:
+    """Best-effort conversion of the QEMU bus NDJSON to canonical TraceRecords.
+
+    Normalisation rules:
+    - only DUT events are emitted (the background station is a peer),
+    - a ``submit`` opens a submission; after a clean abort or an arbitration
+      loss the driver re-dispatches the same frame, so the next submit of the
+      same CAN id is folded into the same ``msg_uid`` (refmodel semantics),
+    - abort outcomes are attributed to the frame they resolved,
+    - backdated arbitration markers (``arb_start``/``arb_win``) are skipped:
+      their timestamps are reported at SOF time and would look non-monotonic.
+    """
     records: List[TraceRecord] = []
     seq = 0
-    pending: Dict[int, List[str]] = {}
+    uid_by_id: Dict[int, str] = {}
+    retry_pending = set()
     submit_counter: Dict[int, int] = {}
+
+    def emit(t_ns: int, event: TraceEventType, uid: str, can_id: int) -> None:
+        nonlocal seq
+        records.append(TraceRecord(
+            seq=seq, timestamp_ns=t_ns, event=event,
+            msg_uid=uid, node_id=0, can_id=can_id,
+        ))
+        seq += 1
 
     for line in qemu_ndjson.splitlines():
         line = line.strip()
@@ -25,58 +45,38 @@ def qemu_trace_to_canonical(qemu_ndjson: str) -> List[TraceRecord]:
         raw = json.loads(line)
         ev = raw.get("ev")
         node = raw.get("node", "")
+        if node != "dut":
+            continue
         can_id = int(raw.get("id", 0))
         t_ns = int(raw.get("t_ns", 0))
 
-        if ev == "submit" and node == "dut":
-            submit_counter[can_id] = submit_counter.get(can_id, 0) + 1
-            uid = "dut_0x{:03x}_{}".format(can_id, submit_counter[can_id])
-            records.append(TraceRecord(
-                seq=seq, timestamp_ns=t_ns, event=TraceEventType.EV_QUEUE_SUBMIT,
-                msg_uid=uid, node_id=0, can_id=can_id,
-            ))
-            pending.setdefault(can_id, []).append(uid)
-            seq += 1
-
-        elif ev == "tx_done" and node == "dut":
-            if pending.get(can_id):
-                uid = pending[can_id].pop(0)
+        if ev == "submit":
+            if can_id in retry_pending:
+                retry_pending.discard(can_id)
             else:
                 submit_counter[can_id] = submit_counter.get(can_id, 0) + 1
-                uid = "dut_0x{:03x}_{}".format(can_id, submit_counter[can_id])
-            records.append(TraceRecord(
-                seq=seq, timestamp_ns=t_ns, event=TraceEventType.EV_TX_ACK,
-                msg_uid=uid, node_id=0, can_id=can_id,
-            ))
-            seq += 1
+                uid_by_id[can_id] = "dut_0x{:03x}_{}".format(can_id, submit_counter[can_id])
+                emit(t_ns, TraceEventType.EV_QUEUE_SUBMIT, uid_by_id[can_id], can_id)
+
+        elif ev == "tx_done":
+            if can_id in uid_by_id:
+                emit(t_ns, TraceEventType.EV_TX_ACK, uid_by_id.pop(can_id), can_id)
 
         elif ev in ("abort_clean_queued", "abort_clean_arb"):
-            uid = "dut_0x{:03x}_abort".format(can_id)
-            records.append(TraceRecord(seq=seq, timestamp_ns=t_ns, event=TraceEventType.EV_ABORT_ISSUED,
-                                     msg_uid=uid, node_id=0, can_id=can_id))
-            seq += 1
-            records.append(TraceRecord(seq=seq, timestamp_ns=t_ns, event=TraceEventType.EV_ABORT_RESOLVED_CLEAN,
-                                     msg_uid=uid, node_id=0, can_id=can_id))
-            seq += 1
+            if can_id in uid_by_id:
+                emit(t_ns, TraceEventType.EV_ABORT_RESOLVED_CLEAN, uid_by_id[can_id], can_id)
+                retry_pending.add(can_id)
 
         elif ev == "abort_late":
-            uid = "dut_0x{:03x}_abort".format(can_id)
-            records.append(TraceRecord(seq=seq, timestamp_ns=t_ns, event=TraceEventType.EV_ABORT_ISSUED,
-                                     msg_uid=uid, node_id=0, can_id=can_id))
-            seq += 1
-            records.append(TraceRecord(seq=seq, timestamp_ns=t_ns, event=TraceEventType.EV_ABORT_RESOLVED_LATE,
-                                     msg_uid=uid, node_id=0, can_id=can_id))
-            seq += 1
+            # Not terminal: the frame still transmits, so the entry stays open
+            # for its EV_TX_ACK.
+            if can_id in uid_by_id:
+                emit(t_ns, TraceEventType.EV_ABORT_RESOLVED_LATE, uid_by_id[can_id], can_id)
 
-        elif ev == "arb_lost" and node == "dut":
-            records.append(TraceRecord(seq=seq, timestamp_ns=t_ns, event=TraceEventType.EV_BUS_ARB_LOST,
-                                     msg_uid="dut_0x{:03x}".format(can_id), node_id=0, can_id=can_id))
-            seq += 1
-
-        elif ev == "arb_win" and node == "dut":
-            records.append(TraceRecord(seq=seq, timestamp_ns=t_ns, event=TraceEventType.EV_HW_LOAD,
-                                     msg_uid="dut_0x{:03x}".format(can_id), node_id=0, can_id=can_id))
-            seq += 1
+        elif ev == "arb_lost":
+            if can_id in uid_by_id:
+                emit(t_ns, TraceEventType.EV_BUS_ARB_LOST, uid_by_id[can_id], can_id)
+                retry_pending.add(can_id)
 
     return records
 

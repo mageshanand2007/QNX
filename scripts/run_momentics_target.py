@@ -51,6 +51,9 @@ def main() -> int:
     parser.add_argument("--no-test", action="store_true", help="Do not probe port 8000")
     parser.add_argument("--check", action="store_true",
                         help="Boot, verify :8000, shut down and exit (for CI/verification)")
+    parser.add_argument("--open-ide", action="store_true", help="Launch Momentics once qconn is up")
+    parser.add_argument("--ide", type=Path, default=Path(r"C:\QNX\qnxmomenticside\qde.exe"),
+                        help=r"Momentics executable (default: C:\QNX\qnxmomenticside\qde.exe)")
     args = parser.parse_args()
 
     ensure_ifs(rebuild=args.rebuild)
@@ -104,6 +107,13 @@ def main() -> int:
             print("[MOMENTICS] qconn reachable at 127.0.0.1:8000  ->  open Momentics IDE and connect to 127.0.0.1:8000")
         else:
             print("[MOMENTICS] WARNING: port 8000 not reachable. Check /tmp/mom*.log in WSL.", file=sys.stderr)
+
+    if args.open_ide and not args.check:
+        if args.ide.exists():
+            subprocess.Popen([str(args.ide)])
+            print(f"[MOMENTICS] launched {args.ide}")
+        else:
+            print(f"[MOMENTICS] WARNING: {args.ide} not found; open Momentics manually", file=sys.stderr)
 
     print("[MOMENTICS] QEMU running. Press Ctrl+C to stop.")
     if args.check:

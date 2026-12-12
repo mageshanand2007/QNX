@@ -47,7 +47,7 @@ QNX/
 ├── scripts/
 │   ├── run_qemu_demo.py     # One-command live QNX 8.0 + Timed QEMU launcher & reporter
 │   ├── run_momentics_target.py # Boots the Momentics target (qconn on 127.0.0.1:8000)
-│   ├── qemu_oracle.py      # Replays a QNX+QEMU capture through the host oracle/verdict
+│   ├── run_qemu_oracle.py  # Replays a QNX+QEMU capture through the host oracle/verdict
 │   ├── can_scope.py         # Local workbench server (feed, run state, incremental trace)
 │   ├── build_report.py      # Standalone offline report from the same shared data layer
 │   ├── run_manifest.py      # Run identity, artifact digests, state & determinism helpers
