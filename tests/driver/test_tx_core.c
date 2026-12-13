@@ -1148,6 +1148,304 @@ static void test_tx_policy_prio_abort_mixed_frames(void)
     printf("  -> PASS\n");
 }
 
+/* ========================================================================= */
+/* Test: Rapid Concurrent Enqueue Under Mock Interrupt Bursts (AGENTS §5.2)  */
+/* ========================================================================= */
+
+#define STRESS_ID_BASE     0x010u
+#define STRESS_FRAME_COUNT 90u   /* Deliberately exceeds the 64-slot pool */
+#define STRESS_SATURATION  80u   /* Back-to-back submissions with no IRQ service */
+#define STRESS_STEPS       600u
+#define STRESS_ID_STRIDE   37u
+
+typedef struct stress_record {
+    uint32_t idx;               /**< Frame identity index (0..STRESS_FRAME_COUNT-1) */
+    bool     is_complete;       /**< true: COMPLETE event, false: ABORTED event */
+} stress_record_t;
+
+static uint32_t       g_stress_lcg_state;
+static stress_record_t g_stress_events[STRESS_FRAME_COUNT];
+static size_t         g_stress_event_count;
+static uint32_t       g_stress_aborted_count;
+static bool           g_stress_completed[STRESS_FRAME_COUNT];
+
+/**
+ * @brief Deterministic 32-bit LCG (Numerical Recipes constants).
+ *        Keeps the burst schedule reproducible without libc rand() state.
+ */
+static uint32_t stress_lcg_next(void)
+{
+    g_stress_lcg_state = (g_stress_lcg_state * 1664525u) + 1013904223u;
+    return g_stress_lcg_state >> 16;
+}
+
+/** @brief Map an arrival index to a permuted standard CAN ID (unique per index). */
+static uint32_t stress_frame_id(size_t idx)
+{
+    return STRESS_ID_BASE + (uint32_t)((idx * STRESS_ID_STRIDE) % STRESS_FRAME_COUNT);
+}
+
+static void on_stress_event(const can_frame_t *frame, can_tx_event_t event, void *user_data)
+{
+    (void)user_data;
+    assert(frame != NULL);
+    assert(frame->can_id >= STRESS_ID_BASE);
+    assert((frame->can_id - STRESS_ID_BASE) < STRESS_FRAME_COUNT);
+
+    if (event == CAN_TX_EVENT_COMPLETE) {
+        uint32_t idx = frame->can_id - STRESS_ID_BASE;
+        /* A frame must never be reported as transmitted twice */
+        assert(g_stress_completed[idx] == false);
+        g_stress_completed[idx] = true;
+        assert(g_stress_event_count < STRESS_FRAME_COUNT);
+        g_stress_events[g_stress_event_count].idx = idx;
+        g_stress_events[g_stress_event_count].is_complete = true;
+        g_stress_event_count++;
+    } else if (event == CAN_TX_EVENT_ABORTED) {
+        g_stress_aborted_count++;
+    } else {
+        /* CAN_TX_EVENT_ERROR must not occur in this scenario */
+        assert(event == CAN_TX_EVENT_COMPLETE || event == CAN_TX_EVENT_ABORTED);
+    }
+}
+
+/** @brief Pool accounting: every accepted frame is still owned until it completes. */
+static void stress_check_pool_balance(const can_tx_core_t *core, size_t accepted)
+{
+    size_t capacity = frame_pool_get_capacity(&core->pool);
+    assert(accepted >= g_stress_event_count);
+    assert((accepted - g_stress_event_count) <= capacity);
+    assert(frame_pool_get_free_count(&core->pool) ==
+           (capacity - (accepted - g_stress_event_count)));
+}
+
+/**
+ * @brief Deliver 1..3 back-to-back hardware interrupts whose resolution is
+ *        chosen by the LCG (clean abort, late abort, arbitration loss, spurious RX).
+ */
+static void stress_deliver_irq_burst(can_tx_core_t *core, mock_sja1000_t *mock)
+{
+    uint32_t burst = 1u + (stress_lcg_next() % 3u);
+
+    for (uint32_t i = 0; i < burst; i++) {
+        if (core->state == CAN_TX_STATE_ABORT_PENDING) {
+            switch (stress_lcg_next() % 3u) {
+            case 0:
+                mock_sja1000_trigger_abort_clean(mock);
+                break;
+            case 1:
+                mock_sja1000_trigger_abort_too_late(mock);
+                break;
+            default:
+                mock_sja1000_trigger_abort_arb_loss(mock, (uint8_t)(stress_lcg_next() % 13u));
+                break;
+            }
+        } else if (core->state == CAN_TX_STATE_TRANSMITTING) {
+            if ((stress_lcg_next() % 4u) == 0u) {
+                /* Spurious receive interrupt while SR.TBS stays 0: must be a no-op */
+                mock->regs[SJA1000_REG_IR] |= SJA1000_IR_RI;
+            } else {
+                mock_sja1000_trigger_tx_complete(mock);
+            }
+        } else {
+            /* Spurious interrupt with an already released buffer in IDLE */
+            mock->regs[SJA1000_REG_IR] |= SJA1000_IR_RI;
+        }
+
+        can_tx_irq_handler(core);
+    }
+}
+
+static void test_concurrent_enqueue_under_irq_bursts(void)
+{
+    printf("[TEST] TX Core rapid concurrent enqueue under mock IRQ bursts...\n");
+
+    static const can_tx_policy_t policies[3] = {
+        CAN_TX_POLICY_FIFO, CAN_TX_POLICY_PRIO, CAN_TX_POLICY_PRIO_ABORT
+    };
+
+    for (size_t p = 0; p < 3u; p++) {
+        can_tx_policy_t policy = policies[p];
+        mock_sja1000_t mock;
+        can_tx_core_t core;
+
+        mock_sja1000_init(&mock);
+        assert(can_tx_core_init(&core, mock_sja1000_get_hal(&mock), policy,
+                                g_core_pool_mem, sizeof(g_core_pool_mem)) == CAN_STATUS_OK);
+        can_tx_register_callback(&core, on_stress_event, NULL);
+
+        memset(g_stress_completed, 0, sizeof(g_stress_completed));
+        memset(g_stress_events, 0, sizeof(g_stress_events));
+        g_stress_event_count = 0;
+        g_stress_aborted_count = 0;
+        g_stress_lcg_state = 0xC0FFEEu + (uint32_t)(p * 7919u);
+
+        size_t     accepted = 0;
+        size_t     next_idx = 0;
+        uint32_t   full_rejections = 0;
+        size_t     capacity = frame_pool_get_capacity(&core.pool);
+        can_frame_t frame;
+
+        memset(&frame, 0, sizeof(frame));
+
+        /*
+         * Phase A: rapid enqueue burst with no interrupt servicing. The frame
+         * pool, not the bus, must become the limiter, and every refused
+         * submission must return CAN_STATUS_ERR_FULL without leaking a slot.
+         */
+        for (uint32_t step = 0; step < STRESS_SATURATION; step++) {
+            frame.can_id = stress_frame_id(next_idx);
+            frame.can_dlc = (uint8_t)((next_idx % 8u) + 1u);
+            frame.data[0] = (uint8_t)(next_idx & 0xFFu);
+            frame.flags = 0;
+            frame.timestamp_us = (uint64_t)step * 100u;
+
+            can_status_t st = can_tx_enqueue(&core, &frame);
+            if (st == CAN_STATUS_OK) {
+                accepted++;
+                next_idx++;
+            } else {
+                assert(st == CAN_STATUS_ERR_FULL);
+                full_rejections++;
+            }
+
+            stress_check_pool_balance(&core, accepted);
+        }
+
+        /* The burst must fill every pool slot exactly once, then reject */
+        assert(accepted == capacity);
+        assert(full_rejections == (STRESS_SATURATION - capacity));
+        assert(full_rejections > 0u);
+        assert(frame_pool_is_full(&core.pool) == true);
+
+        /* Phase B: interleaved enqueue and interrupt bursts */
+        for (uint32_t step = 0; step < STRESS_STEPS; step++) {
+            if ((stress_lcg_next() % 10u) < 6u && next_idx < STRESS_FRAME_COUNT) {
+                frame.can_id = stress_frame_id(next_idx);
+                frame.can_dlc = (uint8_t)((next_idx % 8u) + 1u);
+                frame.data[0] = (uint8_t)(next_idx & 0xFFu);
+                frame.flags = 0;
+                frame.timestamp_us = (uint64_t)step * 100u;
+
+                uint32_t at_before = mock.at_count;
+                can_status_t st = can_tx_enqueue(&core, &frame);
+
+                if (st == CAN_STATUS_OK) {
+                    accepted++;
+                    next_idx++;
+
+                    if (mock.at_count > at_before) {
+                        /* Preemption is legal only for a strictly higher-priority frame */
+                        assert(policy == CAN_TX_POLICY_PRIO_ABORT);
+                        assert(core.state == CAN_TX_STATE_ABORT_PENDING);
+                        assert(core.hw_frame != NULL);
+                        assert(can_frame_prio_cmp(&frame, core.hw_frame) < 0);
+                    }
+                } else {
+                    assert(st == CAN_STATUS_ERR_FULL);
+                    full_rejections++;
+                }
+            } else {
+                stress_deliver_irq_burst(&core, &mock);
+            }
+
+            stress_check_pool_balance(&core, accepted);
+        }
+
+        /* Phase C: bounded drain - submit the rest and service hardware */
+        for (uint32_t guard = 0; guard < 4000u; guard++) {
+            bool progressed = false;
+
+            if (next_idx < STRESS_FRAME_COUNT) {
+                frame.can_id = stress_frame_id(next_idx);
+                frame.can_dlc = (uint8_t)((next_idx % 8u) + 1u);
+                frame.data[0] = (uint8_t)(next_idx & 0xFFu);
+                frame.flags = 0;
+
+                can_status_t st = can_tx_enqueue(&core, &frame);
+                if (st == CAN_STATUS_OK) {
+                    accepted++;
+                    next_idx++;
+                    progressed = true;
+                } else {
+                    assert(st == CAN_STATUS_ERR_FULL);
+                    full_rejections++;
+                }
+            }
+
+            if (core.state != CAN_TX_STATE_IDLE) {
+                if (core.state == CAN_TX_STATE_ABORT_PENDING) {
+                    mock_sja1000_trigger_abort_clean(&mock);
+                } else {
+                    mock_sja1000_trigger_tx_complete(&mock);
+                }
+                can_tx_irq_handler(&core);
+                progressed = true;
+            }
+
+            stress_check_pool_balance(&core, accepted);
+
+            if (!progressed) {
+                break;
+            }
+        }
+
+        /* No frame lost, none duplicated, no resource leaked */
+        assert(next_idx == STRESS_FRAME_COUNT);
+        assert(core.state == CAN_TX_STATE_IDLE);
+        assert(core.hw_frame == NULL);
+        assert(g_stress_event_count == STRESS_FRAME_COUNT);
+        for (size_t i = 0; i < STRESS_FRAME_COUNT; i++) {
+            assert(g_stress_completed[i] == true);
+        }
+        assert(frame_pool_is_empty(&core.pool) == true);
+        assert(can_fifo_get_count(&core.fifo_queue) == 0u);
+        assert(can_prio_get_count(&core.prio_queue) == 0u);
+
+        can_tx_stats_t stats;
+        assert(can_tx_get_stats(&core, &stats) == CAN_STATUS_OK);
+        assert(stats.frames_enqueued == STRESS_FRAME_COUNT);
+        assert(stats.frames_transmitted == STRESS_FRAME_COUNT);
+        assert(stats.pool_exhaustion_count == full_rejections);
+        assert(stats.watchdog_resets == 0u);
+        assert(stats.abort_requests_issued == mock.at_count);
+        assert((stats.aborts_successful + stats.aborts_too_late) == mock.at_count);
+        assert(g_stress_aborted_count == stats.aborts_successful);
+
+        /* Every hardware load resolves into exactly one COMPLETE or ABORTED event */
+        assert(((uint32_t)g_stress_event_count + g_stress_aborted_count) == mock.tr_count);
+        /* Each clean abort forces exactly one extra TX buffer load */
+        assert(mock.tr_count == (STRESS_FRAME_COUNT + stats.aborts_successful));
+
+        if (policy == CAN_TX_POLICY_FIFO) {
+            /* Strict arrival order is preserved even with IRQ bursts and pool pressure */
+            assert(mock.at_count == 0u);
+            for (size_t i = 0; i < STRESS_FRAME_COUNT; i++) {
+                assert(g_stress_events[i].is_complete == true);
+                assert(g_stress_events[i].idx == ((i * STRESS_ID_STRIDE) % STRESS_FRAME_COUNT));
+            }
+        } else if (policy == CAN_TX_POLICY_PRIO) {
+            /* PRIO never aborts the hardware buffer */
+            assert(mock.at_count == 0u);
+            assert(stats.aborts_successful == 0u);
+            assert(stats.aborts_too_late == 0u);
+        } else {
+            /* PRIO_ABORT must exercise both abort resolutions under burst pressure */
+            assert(mock.at_count > 0u);
+            assert((stats.aborts_successful + stats.aborts_too_late) == mock.at_count);
+        }
+
+        printf("  [%s] enqueued=%u full=%u at=%u ok=%u late=%u tr=%u\n",
+               (policy == CAN_TX_POLICY_FIFO) ? "FIFO" :
+               (policy == CAN_TX_POLICY_PRIO) ? "PRIO" : "PRIO_ABORT",
+               (unsigned)stats.frames_enqueued, (unsigned)full_rejections,
+               (unsigned)mock.at_count, (unsigned)stats.aborts_successful,
+               (unsigned)stats.aborts_too_late, (unsigned)mock.tr_count);
+    }
+
+    printf("  -> PASS\n");
+}
+
 int main(void)
 {
     printf("=== Starting CAN TX Core Unit Tests ===\n");
@@ -1169,6 +1467,7 @@ int main(void)
     test_tx_policy_prio_abort_case_c_extended();
     test_watchdog_edge_cases();
     test_tx_policy_prio_abort_mixed_frames();
+    test_concurrent_enqueue_under_irq_bursts();
     printf("=== All CAN TX Core Unit Tests PASSED ===\n");
     return 0;
 }
